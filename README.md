@@ -75,7 +75,26 @@ ros2 launch perception_common warning_fusion.launch.py
 
 ```bash
 ros2 launch perception_common perception_bringup_v2.launch.py use_bag:=false
+
+-----------------------------------------------------------------------------------
+#文件路径
+/etc/systemd/system/perception.service
+
+# 相关命令
+systemctl status perception.service   # 看状态
+journalctl -u perception.service -f   # 看日志
+sudo systemctl stop perception.service    # 停止
+sudo systemctl restart perception.service # 重启
+sudo systemctl disable perception.service # 取消开机自启
+
+#cpu分析
+ps -eo pid,pcpu,pmem,args --sort=-pcpu | \
+  grep -E 'install/(lslidar|lidar|pointcloud|range_image|elevation|perception)' | \
+  grep -v grep | \
+  awk '{pid=$1; cpu=$2; mem=$3; node="?"; for(i=1;i<=NF;i++){if($i ~ /^__node:=/){node=substr($i,9); break}} printf "%-8s %6s %5s  %s\n", pid, cpu, mem, node}'
+-----------------------------------------------------------------------------------
 ```
+整个流程按算力占用排序，分析每一步的计算量有哪些，什么情况下会发生cpu占用凸升的情况
 
 等价于按顺序启动：镭神雷达驱动 → 调平 → 预处理 → 边坡检测 → 障碍物检测 → 报警融合，并拉起 `front.rviz` / `rear.rviz`。
 

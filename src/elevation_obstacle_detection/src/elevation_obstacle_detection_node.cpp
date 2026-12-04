@@ -39,6 +39,7 @@
 #include <Eigen/Dense>
 #include <Eigen/Eigenvalues>
 
+#include <array>
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -54,6 +55,17 @@
 
 namespace
 {
+// ---- 直方图分位参数（用于每格地面参考高度 P10，抗底部离群点）----
+// 直方图记录的是「点相对该格 min_z 的高度」，不依赖绝对 z（调平只去倾角、地面 z 非 0）。
+// 相对高度范围 0~4m、bin 宽 0.02m，足够分辨 0.15m 级高度差。
+constexpr float kHistHMin = 0.0f;
+constexpr float kHistHMax = 4.0f;
+constexpr float kHistBinWidth = 0.02f;
+constexpr int kHistNumBins =
+  static_cast<int>((kHistHMax - kHistHMin) / kHistBinWidth + 0.5f);  // 200
+// 格内点数低于此值时分位数无统计意义，退回 min_z
+constexpr int kMinPointsForPercentile = 5;
+
 // 二维栅格索引编码：gx 高 32 位、gy 低 32 位（支持负坐标）
 inline int64_t cellKey(int gx, int gy)
 {
@@ -123,6 +135,7 @@ public:
     grid_size_m_ = declare_parameter<double>("grid_size_m", 0.3);
     ground_window_ = declare_parameter<int>("ground_window", 1);
     height_threshold_ = declare_parameter<double>("height_threshold", 0.25);
+    step_threshold_ = declare_parameter<double>("step_threshold", 0.08);
     cluster_tolerance_ = declare_parameter<double>("cluster_tolerance", 0.5);
     min_cluster_size_ = declare_parameter<int>("min_cluster_size", 10);
     max_cluster_size_ = declare_parameter<int>("max_cluster_size", 100000);
@@ -189,10 +202,10 @@ public:
       get_logger(),
       "elevation_obstacle_detection started (lidar_name=%s): input=%s, frame=%s, "
       "range=[%.1f,%.1f]m, grid=%.2fm, window=%d, height_thresh=%.2fm, "
-      "cluster_tolerance=%.2fm, min_points=%d",
+      "step_thresh=%.2fm, cluster_tolerance=%.2fm, min_points=%d",
       lidar_name_.c_str(), input_topic_.c_str(), frame_id_.c_str(),
       min_range_, max_range_, grid_size_m_, ground_window_, height_threshold_,
-      cluster_tolerance_, min_cluster_size_);
+      step_threshold_, cluster_tolerance_, min_cluster_size_);
     RCLCPP_INFO(
       get_logger(),
       "障碍物告警: %s (强制类别=%s, warn_dist=%.1fm, heartbeat=%.1fHz, timeout=%.2fs)",
@@ -207,7 +220,30 @@ private:
   {
     float min_z = std::numeric_limits<float>::max();
     int count = 0;
+    // 高度直方图（uint16 计数，假设单格点数 < 65536，降采样后必然成立）
+    std::array<uint16_t, kHistNumBins> hist{};
+    // 该格用于地面参考的高度：栅格化完成后填充（点数足够=P10，过少=min_z）
+    float ground_z = std::numeric_limits<float>::max();
+    // 4 邻域格 ground_z 的最小值（DEM 阶跃用），用于判「该格相对紧邻地面的凸起高度」
+    float neighbor_min_z = std::numeric_limits<float>::max();
   };
+
+  // 格内地面参考高度：点数足够时取「min_z + 相对高度 P10」（抗底部离群点），过少时退回 min_z
+  static float cellGroundZ(const CellInfo & cell)
+  {
+    if (cell.count < kMinPointsForPercentile) {
+      return cell.min_z;
+    }
+    const int target = std::max(1, static_cast<int>(std::ceil(cell.count * 0.1f)));
+    int acc = 0;
+    for (int b = 0; b < kHistNumBins; ++b) {
+      acc += cell.hist[b];
+      if (acc >= target) {
+        return cell.min_z + kHistHMin + (b + 0.5f) * kHistBinWidth;
+      }
+    }
+    return cell.min_z + kHistHMax;
+  }
 
   // 每个保留簇的几何摘要（与 Boxs.box 一一对应、同序），用于挑最近威胁物
   struct BoxGeom
@@ -246,11 +282,12 @@ private:
     pcl::PointCloud<pcl::PointXYZ> cloud;
     pcl::fromROSMsg(*msg, cloud);
 
-    // ---- 1) 栅格化：每格最低点高度建 DEM ----
+    // ---- 1) 栅格化：每格最低点高度 + 相对高度直方图 ----
     std::unordered_map<int64_t, CellInfo> cells;
     cells.reserve(cloud.size());
     const float inv_grid = static_cast<float>(1.0 / grid_size_m_);
 
+    // 第一遍：只统计 min_z 与点数
     for (const auto & p : cloud.points) {
       if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z)) {
         continue;
@@ -266,10 +303,53 @@ private:
       ++cell.count;
     }
 
-    // ---- 2) 邻域最小值低通 + 相对高度差判定障碍物点 ----
+    // 第二遍：按「相对该格 min_z 的高度」累加直方图（不依赖绝对 z）
+    for (const auto & p : cloud.points) {
+      if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z)) {
+        continue;
+      }
+      const float range = std::hypot(p.x, p.y);
+      if (range < min_range_ || range > max_range_) {
+        continue;
+      }
+      const int gx = static_cast<int>(std::floor(p.x * inv_grid));
+      const int gy = static_cast<int>(std::floor(p.y * inv_grid));
+      CellInfo & cell = cells[cellKey(gx, gy)];  // 第一遍已插入
+      const float rel = p.z - cell.min_z;
+      int bin = static_cast<int>((rel - kHistHMin) / kHistBinWidth);
+      if (bin < 0) {
+        bin = 0;
+      } else if (bin >= kHistNumBins) {
+        bin = kHistNumBins - 1;
+      }
+      ++cell.hist[bin];
+    }
+
+    // ---- 1b) 填充每格的地面参考高度（点数足够=min_z+P10相对，过少=min_z）----
+    for (auto & kv : cells) {
+      kv.second.ground_z = cellGroundZ(kv.second);
+    }
+
+    // ---- 1c) 填充每格的 4 邻域地面参考最小值（DEM 相邻格阶跃用）----
+    static const int kNeighborDirs[4][2] = {{1, 0}, {-1, 0}, {0, 1}, {0, -1}};
+    for (auto & kv : cells) {
+      const int gx = keyToGx(kv.first);
+      const int gy = keyToGy(kv.first);
+      float nb_min = std::numeric_limits<float>::max();
+      for (const auto & d : kNeighborDirs) {
+        const auto it = cells.find(cellKey(gx + d[0], gy + d[1]));
+        if (it != cells.end()) {
+          nb_min = std::min(nb_min, it->second.ground_z);
+        }
+      }
+      kv.second.neighbor_min_z = nb_min;  // 无 4 邻域时保持 max，判定时跳过
+    }
+
+    // ---- 2) 邻域最小值低通 + 相对高度差 + DEM 阶跃判定障碍物点 ----
     pcl::PointCloud<pcl::PointXYZ>::Ptr obstacle(new pcl::PointCloud<pcl::PointXYZ>());
     obstacle->header = cloud.header;
     const int w = std::max(0, ground_window_);
+    const float step_thresh = static_cast<float>(step_threshold_);
 
     for (const auto & p : cloud.points) {
       if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z)) {
@@ -282,14 +362,14 @@ private:
       const int gx = static_cast<int>(std::floor(p.x * inv_grid));
       const int gy = static_cast<int>(std::floor(p.y * inv_grid));
 
-      // 局部参考地面 = 邻域窗口内各格最低高度的最小值（跟随起伏）
+      // 大尺度高度参考：邻域窗口内各格地面参考高度(P10)的最小值（跟随起伏）
       float local_ground = std::numeric_limits<float>::max();
       bool found = false;
       for (int dx = -w; dx <= w; ++dx) {
         for (int dy = -w; dy <= w; ++dy) {
           const auto it = cells.find(cellKey(gx + dx, gy + dy));
-          if (it != cells.end()) {
-            local_ground = std::min(local_ground, it->second.min_z);
+          if (it != cells.end() && it->second.ground_z < local_ground) {
+            local_ground = it->second.ground_z;
             found = true;
           }
         }
@@ -297,7 +377,24 @@ private:
       if (!found) {
         continue;  // 邻域内没有可靠地面参考，跳过
       }
-      if (p.z - local_ground > height_threshold_) {
+      const float dz = p.z - local_ground;
+      if (dz <= static_cast<float>(height_threshold_)) {
+        continue;
+      }
+
+      // 小尺度阶跃（DEM 相邻格阶跃，方向无关）：
+      // 点相对 4 邻域最低地面格的高度 > step_threshold（米）
+      // 尖锐凸起（石头/履带隆起）紧邻地面差大 → 检；平缓凸起紧邻地面差小 → 滤掉。
+      const auto cell_it = cells.find(cellKey(gx, gy));
+      if (cell_it == cells.end()) {
+        continue;
+      }
+      const float nb_min = cell_it->second.neighbor_min_z;
+      if (nb_min >= std::numeric_limits<float>::max()) {
+        continue;  // 该格没有 4 邻域邻居，无法算阶跃
+      }
+      const float step = p.z - nb_min;  // 点级：点相对紧邻地面的高度（对格内少量高点也敏感）
+      if (step > step_thresh) {
         obstacle->push_back(p);
       }
     }
@@ -430,7 +527,7 @@ private:
     pub_cloud_->publish(cloud_msg);
   }
 
-  // 发布局部参考地面栅格点（每格一个点，位于格中心，z=该格最低高度），用于 rviz 验证 DEM
+  // 发布局部参考地面栅格点（每格一个点，位于格中心，z=该格地面参考高度 P10），用于 rviz 验证 DEM
   void publishGroundGrid(
     const std_msgs::msg::Header & header,
     const std::unordered_map<int64_t, CellInfo> & cells)
@@ -447,7 +544,7 @@ private:
       pcl::PointXYZ p;
       p.x = gx * grid_size_m_ + half;
       p.y = gy * grid_size_m_ + half;
-      p.z = kv.second.min_z;
+      p.z = kv.second.ground_z;
       grid.push_back(p);
     }
     sensor_msgs::msg::PointCloud2 cloud_msg;
@@ -735,6 +832,7 @@ private:
   double grid_size_m_ = 0.3;
   int ground_window_ = 1;
   double height_threshold_ = 0.25;
+  double step_threshold_ = 0.08;  // DEM 相邻格阶跃阈值（米）：点比 4 邻域最低地面高出该值才判障碍物
   double cluster_tolerance_ = 0.5;
   int min_cluster_size_ = 10;
   int max_cluster_size_ = 100000;
