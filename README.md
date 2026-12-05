@@ -73,7 +73,9 @@ ros2 launch perception_common warning_fusion.launch.py
 
 ## 7. 一键启动以上所有节点
 
+
 ```bash
+colcon build --cmake-args -DCMAKE_BUILD_TYPE=Release
 ros2 launch perception_common perception_bringup_v2.launch.py use_bag:=false
 
 -----------------------------------------------------------------------------------
