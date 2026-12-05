@@ -27,7 +27,7 @@ pointcloud_preprocess_front:
     dust_filter_vert_angle_resolution: 2.0    # 垂直角分辨率（°）
     dust_filter_range_resolution: 0.2         # 近处基准距离分辨率（m）
     dust_filter_range_growth: 0.02            # bin 宽随距离线性增长率（每米增加 0.02m）
-    dust_filter_min_density: 45                # 网格内点数 < 该阈值 → 判为扬尘剔除（当前帧+历史帧累积）
+    dust_filter_min_density: 35                # 网格内点数 < 该阈值 → 判为扬尘剔除（当前帧+历史帧累积）
     dust_filter_history_frames: 0            # 额外累积的历史帧数，共 history+1 帧参与密度统计
 
     # ---- 降采样 ----
@@ -36,8 +36,8 @@ pointcloud_preprocess_front:
 
     # ---- 统计离群点过滤 ----
     enable_outlier_filter: true
-    outlier_mean_k: 20                        # 统计离群点过滤近邻数
-    outlier_std_mul: 1.0                      # 标准差倍数阈值
+    outlier_mean_k: 15                        # 统计离群点过滤近邻数
+    outlier_std_mul: 1.5                      # 标准差倍数阈值
 
     # ---- 高度平滑（水平邻域高度平均）----
     enable_smooth: true
@@ -59,7 +59,7 @@ pointcloud_preprocess_rear:
     dust_filter_vert_angle_resolution: 2.0
     dust_filter_range_resolution: 0.2
     dust_filter_range_growth: 0.02
-    dust_filter_min_density: 45
+    dust_filter_min_density: 35
     dust_filter_history_frames: 0
 
     # ---- 降采样 ----
@@ -68,8 +68,8 @@ pointcloud_preprocess_rear:
 
     # ---- 统计离群点过滤 ----
     enable_outlier_filter: true
-    outlier_mean_k: 20
-    outlier_std_mul: 1.0
+    outlier_mean_k: 15
+    outlier_std_mul: 1.5
 
     # ---- 高度平滑（水平邻域高度平均）----
     enable_smooth: true
