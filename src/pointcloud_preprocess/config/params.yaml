@@ -27,8 +27,8 @@ pointcloud_preprocess_front:
     dust_filter_vert_angle_resolution: 2.0    # 垂直角分辨率（°）
     dust_filter_range_resolution: 0.2         # 近处基准距离分辨率（m）
     dust_filter_range_growth: 0.02            # bin 宽随距离线性增长率（每米增加 0.02m）
-    dust_filter_min_density: 35                # 网格内点数 < 该阈值 → 判为扬尘剔除（当前帧+历史帧累积）
-    dust_filter_history_frames: 0            # 额外累积的历史帧数，共 history+1 帧参与密度统计
+    dust_filter_min_density: 50                # 网格内点数 < 该阈值 → 判为扬尘剔除（当前帧+历史帧累积）
+    dust_filter_history_frames: 0           # 额外累积的历史帧数，共 history+1 帧参与密度统计
 
     # ---- 降采样 ----
     enable_downsample: true
@@ -41,7 +41,7 @@ pointcloud_preprocess_front:
 
     # ---- 高度平滑（水平邻域高度平均）----
     enable_smooth: true
-    smooth_k_neighbors: 16                    # 水平 k 近邻高度平均的邻居数
+    smooth_k_neighbors: 8                    # 水平 k 近邻高度平均的邻居数
 
 # ============ 后雷达 (rear) ============
 pointcloud_preprocess_rear:
@@ -59,7 +59,7 @@ pointcloud_preprocess_rear:
     dust_filter_vert_angle_resolution: 2.0
     dust_filter_range_resolution: 0.2
     dust_filter_range_growth: 0.02
-    dust_filter_min_density: 35
+    dust_filter_min_density: 50
     dust_filter_history_frames: 0
 
     # ---- 降采样 ----
@@ -73,4 +73,4 @@ pointcloud_preprocess_rear:
 
     # ---- 高度平滑（水平邻域高度平均）----
     enable_smooth: true
-    smooth_k_neighbors: 16
+    smooth_k_neighbors: 8

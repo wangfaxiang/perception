@@ -98,6 +98,7 @@ public:
     this->declare_parameter("stop_release_debounce_frames", 20);  // 解除：连续 N 个无危险周期才解除 stop
     // 急停/报警阈值（唯一真源 = config/params.yaml 的 /** 共享段，与检测实例同源）:
     this->declare_parameter("edge_danger_dist", rclcpp::ParameterType::PARAMETER_DOUBLE);
+    this->declare_parameter("edge_caution_dist", rclcpp::ParameterType::PARAMETER_DOUBLE);
     this->declare_parameter("obstacle_danger_dist", rclcpp::ParameterType::PARAMETER_DOUBLE);
     // 障碍物报警阈值：检测实例原始告警的 detected 只表示「检测到目标」并带实际距离，
     // 距离 ≤ obstacle_warn_dist 才作为威胁进入 /perception/obstacle_warning（报警收口在本节点）
@@ -131,6 +132,7 @@ public:
     this->get_parameter("stop_debounce_frames", stop_debounce_frames_);
     this->get_parameter("stop_release_debounce_frames", stop_release_debounce_frames_);
     this->get_parameter("edge_danger_dist", edge_danger_dist_);
+    this->get_parameter("edge_caution_dist", edge_caution_dist_);
     this->get_parameter("obstacle_danger_dist", obstacle_danger_dist_);
     this->get_parameter("obstacle_warn_dist", obstacle_warn_dist_);
     this->get_parameter("edge_stop_hysteresis_m", edge_stop_hysteresis_m_);
@@ -147,16 +149,17 @@ public:
     if (!(heartbeat_hz_ > 0.0)) heartbeat_hz_ = 10.0;
     if (stop_debounce_frames_ < 1) stop_debounce_frames_ = 1;  // 1 = 触发不消抖，收到即置位
     if (stop_release_debounce_frames_ < 1) stop_release_debounce_frames_ = 1;  // 1 = 解除不消抖，立即解除
-    if (!(edge_danger_dist_ > 0.0) || !(obstacle_danger_dist_ > 0.0) ||
-        !(obstacle_warn_dist_ > 0.0) ||
+    if (!(edge_danger_dist_ > 0.0) || !(edge_caution_dist_ > 0.0) ||
+        !(obstacle_danger_dist_ > 0.0) || !(obstacle_warn_dist_ > 0.0) ||
         edge_stop_hysteresis_m_ < 0.0 || obstacle_stop_hysteresis_m_ < 0.0)
     {
       RCLCPP_FATAL(this->get_logger(),
-                   "阈值非法（edge_danger_dist=%.1f, obstacle_danger_dist=%.1f, "
-                   "obstacle_warn_dist=%.1f, edge_hysteresis=%.1f, obstacle_hysteresis=%.1f）："
+                   "阈值非法（edge_danger_dist=%.1f, edge_caution_dist=%.1f, "
+                   "obstacle_danger_dist=%.1f, obstacle_warn_dist=%.1f, "
+                   "edge_hysteresis=%.1f, obstacle_hysteresis=%.1f）："
                    "须由 config/params.yaml 的 /** 共享段提供且 > 0（hysteresis ≥ 0）",
-                   edge_danger_dist_, obstacle_danger_dist_, obstacle_warn_dist_,
-                   edge_stop_hysteresis_m_, obstacle_stop_hysteresis_m_);
+                   edge_danger_dist_, edge_caution_dist_, obstacle_danger_dist_,
+                   obstacle_warn_dist_, edge_stop_hysteresis_m_, obstacle_stop_hysteresis_m_);
       throw std::runtime_error("invalid danger thresholds");
     }
 
@@ -459,6 +462,36 @@ private:
     const bool obstacle_stop = stop_on_danger_ && obstacle_ready;
     const bool stop = edge_stop || obstacle_stop;
 
+    // description 契约语义（运维可读）：所有达到告警/停车阈值的目标都换行列出；
+    // 级别由各目标的【实时距离】直接判定（不跟随 stop 消抖/滞回电平）：
+    //   障碍物 dist ≤ obstacle_danger_dist → 停车；≤ obstacle_warn_dist → 警告；
+    //   边坡 level = DANGER → 停车；CAUTION → 警告。
+    std::vector<std::string> desc_lines;
+
+    const auto push_obstacle = [&](bool is_front, const ObstacleWarning & o) {
+      if (!isThreatInRange(o)) return;
+      const char *level =
+          o.dist_m <= static_cast<float>(obstacle_danger_dist_) ? "停车" : "警告";
+      desc_lines.push_back(describeLine(level,
+                                        bearingName(is_front, o.obstacle_x, o.obstacle_y),
+                                        "障碍物", o.dist_m,
+                                        static_cast<float>(obstacle_warn_dist_),
+                                        static_cast<float>(obstacle_danger_dist_)));
+    };
+    push_obstacle(true, front_obstacle);
+    push_obstacle(false, rear_obstacle);
+
+    const auto push_edge = [&](bool is_front, const EdgeWarning & e) {
+      if (e.level == EdgeWarning::LEVEL_SAFE) return;
+      const char *level = (e.level == EdgeWarning::LEVEL_DANGER) ? "停车" : "警告";
+      desc_lines.push_back(describeLine(level, is_front ? "前" : "后",
+                                        "边坡", e.dist_to_edge_m,
+                                        static_cast<float>(edge_caution_dist_),
+                                        static_cast<float>(edge_danger_dist_)));
+    };
+    push_edge(true, front_edge);
+    push_edge(false, rear_edge);
+
     StopCommand stop_msg;
     stop_msg.header.stamp = now;  // 契约 §4.3: 每帧填节点时钟 now()
     stop_msg.header.frame_id = frame_id_;
@@ -467,16 +500,9 @@ private:
       stop_msg.stop = true;
       stop_msg.reason = reason;
       if (reason == StopCommand::REASON_EDGE_DANGER)
-      {
         stop_msg.confidence = confidenceOf(edge_out.dist_to_edge_m, edge_danger_dist_);
-        stop_msg.description = std::string(front_edge_wins ? "前方 " : "后方 ") +
-                               formatDist(edge_out.dist_to_edge_m) + " 边坡";
-      }
       else
-      {
         stop_msg.confidence = confidenceOf(obstacle_out.dist_m, obstacle_danger_dist_);
-        stop_msg.description = obstacle_out.description;  // 检测实例已给「方位+距离+类别」
-      }
     }
     else
     {
@@ -484,6 +510,13 @@ private:
       stop_msg.reason = StopCommand::REASON_NONE;  // §5.1: stop=false 时必须为 REASON_NONE
       stop_msg.confidence = 0.0f;                  // §5.1: stop=false 时必须填 0.0
     }
+    std::string desc_text;
+    for (size_t i = 0; i < desc_lines.size(); ++i)
+    {
+      if (i) desc_text += "\n";
+      desc_text += desc_lines[i];
+    }
+    stop_msg.description = desc_text.empty() ? "正常" : desc_text;
     pub_stop_->publish(stop_msg);
 
     // ---- 日志 / 落盘：按来源各自独立记录触发/解除边沿（on-vehicle 调试）----
@@ -744,6 +777,45 @@ private:
     return std::string(buf);
   }
 
+  /// description 用距离文案：整数米不带小数（1米 / 3米），否则保留 1 位小数（1.2米）。
+  static std::string formatMeters(float dist)
+  {
+    const double v = static_cast<double>(dist);
+    char buf[32];
+    if (std::fabs(v - std::round(v)) < 0.05)
+      std::snprintf(buf, sizeof(buf), "%.0f米", v);
+    else
+      std::snprintf(buf, sizeof(buf), "%.1f米", v);
+    return std::string(buf);
+  }
+
+  /// 车辆系方位（只保留用户要求的 6 档）：
+  ///   前雷达坐标 +x=车前方、+y=车左方 → 左前 / 前 / 右前；
+  ///   后雷达坐标 +x=车后方、+y=车右方（雷达自身左 = 车体右）→ 左后 / 后 / 右后。
+  static const char *bearingName(bool is_front, float x, float y)
+  {
+    const double ang = std::atan2(static_cast<double>(y), static_cast<double>(x)) * 180.0 / M_PI;
+    if (is_front)
+    {
+      if (ang >= 22.5 && ang < 157.5) return "左前";
+      if (ang >= -157.5 && ang < -22.5) return "右前";
+      return "前";
+    }
+    // 后雷达：雷达系「左前」= 车体「右后」，雷达系「右前」= 车体「左后」
+    if (ang >= 22.5 && ang < 157.5) return "右后";
+    if (ang >= -157.5 && ang < -22.5) return "左后";
+    return "后";
+  }
+
+  /// 拼接一条 description 行：级别-方位触发源距离X米(报警阈值A,停车阈值B)
+  static std::string describeLine(const char *level, const char *bearing,
+                                  const char *source, float dist,
+                                  float warn_dist, float danger_dist)
+  {
+    return std::string(level) + "-" + bearing + source + "距离" + formatMeters(dist) +
+           "(报警阈值" + formatMeters(warn_dist) + ",停车阈值" + formatMeters(danger_dist) + ")";
+  }
+
   static const char *levelName(uint8_t level)
   {
     switch (level)
@@ -820,7 +892,8 @@ private:
   bool stop_on_danger_{true};
   int stop_debounce_frames_{2};        // 触发消抖：连续 N 帧新告警才置位
   int stop_release_debounce_frames_{2};  // 解除消抖：连续 N 个无危险周期才解除
-  double edge_danger_dist_{0.0};      // 边坡 DANGER 阈值（米，仅供参考 confidence 换算）
+  double edge_danger_dist_{0.0};      // 边坡 DANGER 阈值（米，停车阈值/confidence 换算）
+  double edge_caution_dist_{0.0};     // 边坡 CAUTION 阈值（米，报警阈值，仅 description 展示）
   double obstacle_warn_dist_{0.0};    // 障碍物报警阈值（米）：原始告警 detected 只表示「检测到目标」
   double obstacle_danger_dist_{0.0};  // 障碍物急停阈值（米）
   double edge_stop_hysteresis_m_{0.2};     // 边坡急停滞回量（米），0 = 关闭滞回

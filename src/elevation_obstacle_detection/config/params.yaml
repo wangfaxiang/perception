@@ -29,10 +29,10 @@ elevation_obstacle_detection_front:
 
     max_range: 8.0          # 只取水平距离 20m 内的点
     min_range: 0.3           # 最小水平距离(m)，近处车身/盲区点丢弃
-    grid_size_m: 0.3         # 栅格边长(m)
+    grid_size_m: 0.2         # 栅格边长(m)
     ground_window: 1         # DEM 低通邻域半径(格数)，1=3x3
     height_threshold: 0.15   # 相对局部地面高度差阈值(m)
-    step_threshold: 0.14    # DEM 相邻格阶跃阈值(m)：点比 4 邻域最低地面高出该值才判障碍物
+    step_threshold: 0.15    # DEM 相邻格阶跃阈值(m)：点比 4 邻域最低地面高出该值才判障碍物
     cluster_tolerance: 0.5   # 欧氏聚类距离容差(m)
     min_cluster_size: 15     # 每簇最少点数
     max_cluster_size: 100000 # 每簇最多点数
@@ -67,12 +67,12 @@ elevation_obstacle_detection_rear:
 
     max_range: 10.0
     min_range: 0.3
-    grid_size_m: 0.3
+    grid_size_m: 0.2
     ground_window: 1
-    height_threshold: 0.25
-    step_threshold: 0.23
+    height_threshold: 0.15
+    step_threshold: 0.15
     cluster_tolerance: 0.5
-    min_cluster_size: 30
+    min_cluster_size: 15
     max_cluster_size: 100000
     publish_ground_grid: true
 

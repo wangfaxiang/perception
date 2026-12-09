@@ -47,10 +47,11 @@ cluster_rear  (障碍物)   ─► /cluster_rear/obstacle_warning_raw        ┘
 急停决策（每周期）：
 
 1. **候选 1 边坡**：融合等级 == `LEVEL_DANGER`；`reason=REASON_EDGE_DANGER(4)`，
-   `confidence = clamp(1 − d/edge_danger_dist, 0.5, 1)`，`description = "前方/后方 X.Xm 边坡"`。
+   `confidence = clamp(1 − d/edge_danger_dist, 0.5, 1)`。
 2. **候选 2 障碍物**：`detected=true` 且 `dist_m ≤ obstacle_danger_dist`；
-   `reason` = `obstacle_type`（1 人员 / 2 车辆 / 3 其他），confidence 同式换算，
-   `description` 直接沿用检测实例给出的「方位 + 距离 + 类别」。
+   `reason` = `obstacle_type`（1 人员 / 2 车辆 / 3 其他），confidence 同式换算。
+   `description` 统一为 `级别-方位触发源距离X米`（级别=停车/警告/正常；障碍物方位=前雷达左前/前/右前、
+   后雷达左后/后/右后；边坡方位只区分前/后；触发源=障碍物/边坡），如 `停车-左前障碍物距离1米`、`警告-后边坡距离3米`。
 3. 两个候选**各自独立消抖**（连续 `stop_debounce_frames` 帧**原始告警**成立；按来源帧序号计数，
    不按采样周期——本节点会复用最近一帧最长 `source_timeout_s`，按周期计数会让单帧毛刺蒙混过关）。
 4. 合并：`reason` 取数值最小者（= 优先级最高：**人员 1 > 车辆 2 > 其他 3 > 边坡 4**），
