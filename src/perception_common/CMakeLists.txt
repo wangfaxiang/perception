@@ -14,6 +14,7 @@ find_package(ament_cmake REQUIRED)
 find_package(rclcpp REQUIRED)
 find_package(geometry_msgs REQUIRED)
 find_package(dth_messages REQUIRED)
+find_package(box_msg REQUIRED)
 find_package(sensor_msgs REQUIRED)
 find_package(pcl_conversions REQUIRED)
 find_package(PCL REQUIRED)
@@ -40,6 +41,7 @@ ament_target_dependencies(warning_fusion_node
   rclcpp
   geometry_msgs
   dth_messages
+  box_msg
   sensor_msgs
   pcl_conversions
 )

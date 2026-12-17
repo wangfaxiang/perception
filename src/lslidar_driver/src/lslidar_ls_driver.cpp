@@ -18,6 +18,8 @@
 
 #include <lslidar_driver/lslidar_ls_driver.hpp>
 #include <algorithm>
+#include <cstdint>
+#include <cstring>
 #include <memory>
 
 namespace lslidar_driver {
@@ -187,7 +189,12 @@ namespace lslidar_driver {
     }
 
     bool LslidarLsDriver::createRosIO() {
-        pointcloud_pub_ = node_->create_publisher<sensor_msgs::msg::PointCloud2>(pointcloud_topic, 10); 
+        // 点云为高频传感器数据：用 SensorDataQoS（best effort, depth 5），避免 RELIABLE
+        // 大消息（单帧约 4.6 MB）的心跳/重传与写历史水位开销；订阅端同步使用 SensorDataQoS。
+        pointcloud_pub_ = node_->create_publisher<sensor_msgs::msg::PointCloud2>(
+            pointcloud_topic, rclcpp::SensorDataQoS());
+        heartbeat_pub_ = node_->create_publisher<std_msgs::msg::Header>(
+            "lidar_heartbeat", rclcpp::SensorDataQoS());
         fault_code_pub_ = node_->create_publisher<std_msgs::msg::String>("lslidar_fault_code", 1);
         lidar_info_pub_ = node_->create_publisher<lslidar_msgs::msg::LslidarInformation>("lslidar_device_info", 1);
         if (packet_loss) packet_loss_pub_ = node_->create_publisher<std_msgs::msg::Int64>("packet_loss", 10);
@@ -414,11 +421,42 @@ namespace lslidar_driver {
         if (is_pretreatment) pointcloud_transform_.applyTransform(*cloud);
         if (is_MatrixTransformation) pointcloud_transform_.applyTransform_2(*cloud, MatrixTransform_result);
 
-        auto pc_msg = std::make_unique<sensor_msgs::msg::PointCloud2>();
-        pcl::toROSMsg(*cloud, *pc_msg);
         cloud_time = (cloud_time > 2147483647.0) ? (cloud_time - 2208988800.0) : cloud_time;
-        pc_msg->header.stamp = rclcpp::Time(cloud_time * 1000000000LL);
-        pointcloud_pub_->publish(std::move(pc_msg));
+        const rclcpp::Time stamp(cloud_time * 1000000000LL);
+
+        // 只发布 x/y/z/intensity（16 B/点）：下游（预处理/调平）不使用 rgb/ring/time。
+        // 单帧 143k 点由 4.58 MB 降到 2.29 MB，DDS 回环分片/拷贝与接收端重组同步减半。
+        sensor_msgs::msg::PointCloud2 & pc_msg = compact_msg_;
+        pc_msg.header.stamp = stamp;
+        pc_msg.header.frame_id = frame_id;
+        pc_msg.height = 1;
+        pc_msg.width = static_cast<std::uint32_t>(cloud->size());
+        pc_msg.is_bigendian = false;
+        pc_msg.is_dense = true;
+        pc_msg.point_step = 4 * static_cast<std::uint32_t>(sizeof(float));
+        pc_msg.row_step = pc_msg.point_step * pc_msg.width;
+        pc_msg.fields.resize(4);
+        static const char * const field_names[4] = {"x", "y", "z", "intensity"};
+        for (std::size_t k = 0; k < 4; ++k) {
+            pc_msg.fields[k].name = field_names[k];
+            pc_msg.fields[k].offset = static_cast<std::uint32_t>(k * sizeof(float));
+            pc_msg.fields[k].datatype = sensor_msgs::msg::PointField::FLOAT32;
+            pc_msg.fields[k].count = 1;
+        }
+        pc_msg.data.resize(pc_msg.row_step);
+        std::uint8_t * dst = pc_msg.data.data();
+        for (const auto & p : cloud->points) {
+            const float values[4] = {p.x, p.y, p.z, p.intensity};
+            std::memcpy(dst, values, sizeof(values));
+            dst += sizeof(values);
+        }
+        pointcloud_pub_->publish(pc_msg);
+
+        // 心跳：状态监控只关心「是否还有数据」，订阅这个 16 B 的消息而不是整帧点云
+        std_msgs::msg::Header heartbeat;
+        heartbeat.stamp = stamp;
+        heartbeat.frame_id = frame_id;
+        heartbeat_pub_->publish(heartbeat);
 
         auto time_msg = std::make_unique<std_msgs::msg::Float64>();
         time_msg->data = cloud_time;

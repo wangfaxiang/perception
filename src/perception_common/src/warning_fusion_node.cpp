@@ -26,7 +26,9 @@
  *                      无威胁时输出安全默认值（detected=false / type=0 / dist=999.0）。
  *   急停（§3.3/§5.1）: 两类候选各自独立消抖后合并，reason 取数值最小者
  *                      （= 优先级最高：人员 1 > 车辆 2 > 其他 3 > 边坡 4），
- *                      confidence/description 与胜出候选同源。
+ *                      confidence 与胜出候选同源；description 列出所有达警目标：
+ *                      边坡前后各最多一条（触发必显），障碍物按严重程度每侧最多 N 条
+ *                      （N = stop_description_max_obstacles，数据来自检测实例的 boxs 话题）。
  *
  * 安全默认值与心跳（§4.3）: 启动即进入安全态（stop=false / warning=false / detected=false /
  * 距离 999.0 / 置信度 0.0），周期发布；某路原始告警断流超时按安全默认值参与融合，
@@ -39,6 +41,7 @@
 #include <dth_messages/msg/edge_warning.hpp>
 #include <dth_messages/msg/obstacle_warning.hpp>
 #include <dth_messages/msg/stop_command.hpp>
+#include <box_msg/msg/boxs.hpp>
 
 #include <perception_common/motion_state.hpp>
 
@@ -68,6 +71,7 @@ public:
   using EdgeWarning = dth_messages::msg::EdgeWarning;
   using ObstacleWarning = dth_messages::msg::ObstacleWarning;
   using StopCommand = dth_messages::msg::StopCommand;
+  using Boxs = box_msg::msg::Boxs;
 
   WarningFusion() : Node("warning_fusion")
   {
@@ -103,6 +107,13 @@ public:
     // 障碍物报警阈值：检测实例原始告警的 detected 只表示「检测到目标」并带实际距离，
     // 距离 ≤ obstacle_warn_dist 才作为威胁进入 /perception/obstacle_warning（报警收口在本节点）
     this->declare_parameter("obstacle_warn_dist", rclcpp::ParameterType::PARAMETER_DOUBLE);
+
+    // ---- description 多目标展示（仅影响 /perception/stop_command 文案，不影响报警/急停判定）----
+    // 障碍物逐目标数据来自检测实例的 boxs 话题（全部包围盒）；空 = 回退为原始告警单目标
+    this->declare_parameter<std::string>("front_boxs_topic", "");
+    this->declare_parameter<std::string>("rear_boxs_topic", "");
+    // 每侧最多展示的障碍物条数（前后各自排序后取前 N；边坡前后各 1 条且触发必显，不受此限）
+    this->declare_parameter("stop_description_max_obstacles", 3);
     // 边坡急停滞回量（米）：进入阈值 edge_danger_dist，解除阈值 edge_danger_dist + 该值，
     // 抑制雷达点云在阈值附近抖动造成的 stop 反复开关（0 = 关闭滞回）
     this->declare_parameter("edge_stop_hysteresis_m", 0.2);
@@ -135,6 +146,10 @@ public:
     this->get_parameter("edge_caution_dist", edge_caution_dist_);
     this->get_parameter("obstacle_danger_dist", obstacle_danger_dist_);
     this->get_parameter("obstacle_warn_dist", obstacle_warn_dist_);
+    this->get_parameter("front_boxs_topic", front_boxs_topic_);
+    this->get_parameter("rear_boxs_topic", rear_boxs_topic_);
+    this->get_parameter("stop_description_max_obstacles", stop_desc_max_obstacles_);
+    if (stop_desc_max_obstacles_ < 0) stop_desc_max_obstacles_ = 0;
     this->get_parameter("edge_stop_hysteresis_m", edge_stop_hysteresis_m_);
     this->get_parameter("obstacle_stop_hysteresis_m", obstacle_stop_hysteresis_m_);
     this->get_parameter("front_raw_cloud_topic", front_raw_topic_);
@@ -189,6 +204,17 @@ public:
         rear_obstacle_topic_, rclcpp::QoS(10),
         [this](ObstacleWarning::SharedPtr msg) { onSource(msg, rear_obstacle_); });
 
+    // description 多目标展示：订阅检测实例发布的全部包围盒（按严重程度排序后限量展示）。
+    // 未配置（空话题名）时保持单目标回退，不影响报警/急停主链路。
+    if (!front_boxs_topic_.empty())
+      sub_front_boxs_ = this->create_subscription<Boxs>(
+          front_boxs_topic_, rclcpp::QoS(10),
+          [this](Boxs::SharedPtr msg) { onSource(msg, front_boxs_); });
+    if (!rear_boxs_topic_.empty())
+      sub_rear_boxs_ = this->create_subscription<Boxs>(
+          rear_boxs_topic_, rclcpp::QoS(10),
+          [this](Boxs::SharedPtr msg) { onSource(msg, rear_boxs_); });
+
     // 调试辅助：订阅前后雷达原始点云，按 header.stamp 环形缓冲最近若干帧，
     // 停车触发时用「触发告警携带的源点云时间戳」精确取同一帧落盘。
     // 镭神驱动发布为可靠 QoS(10)，用 rclcpp::QoS(10) 兼容可靠/尽力两种发布方。
@@ -219,6 +245,12 @@ public:
                 stop_on_danger_ ? "true" : "false",
                 stop_debounce_frames_, 1000.0 * stop_debounce_frames_ / heartbeat_hz_,
                 stop_release_debounce_frames_, 1000.0 * stop_release_debounce_frames_ / heartbeat_hz_);
+    RCLCPP_INFO(this->get_logger(),
+                "description 多目标: 障碍物 boxs[前 %s / 后 %s]，每侧最多 %d 条；"
+                "边坡前后各最多 1 条（触发必显）；boxs 未配置/断流 → 原始告警单目标回退",
+                front_boxs_topic_.empty() ? "未配置" : front_boxs_topic_.c_str(),
+                rear_boxs_topic_.empty() ? "未配置" : rear_boxs_topic_.c_str(),
+                stop_desc_max_obstacles_);
     RCLCPP_INFO(this->get_logger(),
                 "调试辅助: 停车事件日志=%s；触发帧原始点云目录=%s（障碍物/边坡各只保留最新一帧），"
                 "原始点云订阅[前 %s + 后 %s]",
@@ -462,24 +494,85 @@ private:
     const bool obstacle_stop = stop_on_danger_ && obstacle_ready;
     const bool stop = edge_stop || obstacle_stop;
 
-    // description 契约语义（运维可读）：所有达到告警/停车阈值的目标都换行列出；
+    // description 契约语义（运维可读）：所有达到告警/停车阈值的目标都单行列出（空格分隔）；
+    //   边坡：前/后各最多一条，触发即必须显示（不受障碍物条数参数限制）；
+    //   障碍物：优先用检测实例 boxs 话题的全部包围盒，按严重程度（停车 > 警告，同级距离近优先）
+    //           排序，每侧最多 stop_description_max_obstacles 条；boxs 未配置/断流回退单目标。
     // 级别由各目标的【实时距离】直接判定（不跟随 stop 消抖/滞回电平）：
     //   障碍物 dist ≤ obstacle_danger_dist → 停车；≤ obstacle_warn_dist → 警告；
     //   边坡 level = DANGER → 停车；CAUTION → 警告。
     std::vector<std::string> desc_lines;
 
-    const auto push_obstacle = [&](bool is_front, const ObstacleWarning & o) {
-      if (!isThreatInRange(o)) return;
+    // 单个障碍物的展示条目（坐标用于方位，dist 为旋转矩形包围盒到雷达的最近距离）
+    struct DescObstacle
+    {
+      float near_x{0.0f};
+      float near_y{0.0f};
+      float dist{0.0f};
+      int level_rank{0};  // 0 = 停车（更严重），1 = 警告
+    };
+
+    // 旋转矩形包围盒到雷达原点的最近点（与 cluster 的包围盒最近距离算法一致，雷达在框内时距离 0）
+    const auto box_nearest = [](const box_msg::msg::Box & b, float & nx, float & ny) {
+      const float hx = b.w * 0.5f;
+      const float hy = b.l * 0.5f;
+      const float cosr = std::cos(b.rt);
+      const float sinr = std::sin(b.rt);
+      // 原点在框坐标系（u=主轴, v=次轴）下 clamp 到框内，得到框上最近点
+      const float cu = std::clamp(-(b.x * cosr + b.y * sinr), -hx, hx);
+      const float cv = std::clamp(b.x * sinr - b.y * cosr, -hy, hy);
+      nx = b.x + cu * cosr - cv * sinr;
+      ny = b.y + cu * sinr + cv * cosr;
+      return std::hypot(nx, ny);
+    };
+
+    const auto push_obstacles = [&](bool is_front, Source<box_msg::msg::Boxs> & src,
+                                    const ObstacleWarning & fallback) {
+      const bool boxs_configured =
+          is_front ? !front_boxs_topic_.empty() : !rear_boxs_topic_.empty();
+      const bool boxs_fresh = boxs_configured && src.seen &&
+                              (this->now() - src.stamp).seconds() <= source_timeout_s_;
+      if (boxs_fresh)
+      {
+        std::vector<DescObstacle> items;
+        items.reserve(src.msg.box.size());
+        for (const auto & b : src.msg.box)
+        {
+          DescObstacle item;
+          item.dist = box_nearest(b, item.near_x, item.near_y);
+          if (item.dist > static_cast<float>(obstacle_warn_dist_)) continue;
+          item.level_rank = item.dist <= static_cast<float>(obstacle_danger_dist_) ? 0 : 1;
+          items.push_back(item);
+        }
+        std::stable_sort(items.begin(), items.end(),
+                         [](const DescObstacle & a, const DescObstacle & b) {
+                           if (a.level_rank != b.level_rank) return a.level_rank < b.level_rank;
+                           return a.dist < b.dist;
+                         });
+        const size_t n = std::min(items.size(), static_cast<size_t>(stop_desc_max_obstacles_));
+        for (size_t i = 0; i < n; ++i)
+        {
+          const char *level = items[i].level_rank == 0 ? "停车" : "警告";
+          desc_lines.push_back(describeLine(level,
+                                            bearingName(is_front, items[i].near_x, items[i].near_y),
+                                            "障碍物", items[i].dist,
+                                            static_cast<float>(obstacle_warn_dist_),
+                                            static_cast<float>(obstacle_danger_dist_)));
+        }
+        return;
+      }
+      // boxs 不可用（未配置 / 断流）：回退为原始告警的单目标
+      if (!isThreatInRange(fallback)) return;
       const char *level =
-          o.dist_m <= static_cast<float>(obstacle_danger_dist_) ? "停车" : "警告";
+          fallback.dist_m <= static_cast<float>(obstacle_danger_dist_) ? "停车" : "警告";
       desc_lines.push_back(describeLine(level,
-                                        bearingName(is_front, o.obstacle_x, o.obstacle_y),
-                                        "障碍物", o.dist_m,
+                                        bearingName(is_front, fallback.obstacle_x, fallback.obstacle_y),
+                                        "障碍物", fallback.dist_m,
                                         static_cast<float>(obstacle_warn_dist_),
                                         static_cast<float>(obstacle_danger_dist_)));
     };
-    push_obstacle(true, front_obstacle);
-    push_obstacle(false, rear_obstacle);
+    push_obstacles(true, front_boxs_, front_obstacle);
+    push_obstacles(false, rear_boxs_, rear_obstacle);
 
     const auto push_edge = [&](bool is_front, const EdgeWarning & e) {
       if (e.level == EdgeWarning::LEVEL_SAFE) return;
@@ -513,7 +606,7 @@ private:
     std::string desc_text;
     for (size_t i = 0; i < desc_lines.size(); ++i)
     {
-      if (i) desc_text += "\n";
+      if (i) desc_text += " ";  // 单行输出：用空格分隔，不用换行符，避免下游按行解析/展示异常
       desc_text += desc_lines[i];
     }
     stop_msg.description = desc_text.empty() ? "正常" : desc_text;
@@ -870,6 +963,7 @@ private:
   rclcpp::Publisher<StopCommand>::SharedPtr pub_stop_;
   rclcpp::Subscription<EdgeWarning>::SharedPtr sub_front_edge_, sub_rear_edge_;
   rclcpp::Subscription<ObstacleWarning>::SharedPtr sub_front_obstacle_, sub_rear_obstacle_;
+  rclcpp::Subscription<Boxs>::SharedPtr sub_front_boxs_, sub_rear_boxs_;
   rclcpp::Subscription<sensor_msgs::msg::PointCloud2>::SharedPtr sub_front_raw_, sub_rear_raw_;
   std::deque<RawFrame> front_raw_buf_, rear_raw_buf_;
   int raw_buffer_frames_{10};
@@ -880,11 +974,14 @@ private:
 
   Source<EdgeWarning> front_edge_, rear_edge_;
   Source<ObstacleWarning> front_obstacle_, rear_obstacle_;
+  Source<Boxs> front_boxs_, rear_boxs_;  // description 多目标展示用（全部包围盒）
   Debounce debounce_edge_, debounce_obstacle_;
 
   std::string edge_topic_, obstacle_topic_, stop_topic_;
   std::string front_edge_topic_, rear_edge_topic_;
   std::string front_obstacle_topic_, rear_obstacle_topic_;
+  std::string front_boxs_topic_, rear_boxs_topic_;
+  int stop_desc_max_obstacles_{3};  // 每侧最多展示的障碍物条数（0 = 不展示障碍物行）
   std::string front_raw_topic_, rear_raw_topic_;
   std::string pcd_save_dir_, stop_log_file_;
   std::string frame_id_;

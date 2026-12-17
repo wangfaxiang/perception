@@ -10,13 +10,14 @@ warning_fusion 的障碍物来源已切到 elevation_obstacle_detection。
        use_bag:=false  启动真实雷达驱动：默认镭神 lslidar_driver（前后双雷达），
                       lidar_driver:=rslidar 可切速腾 rslidar_sdk
        （两个 bag 里的话题名已是 /front/rslidar_points、/rear/rslidar_points，无需 remap）
-  1) lidar_leveling       点云调平      /<side>/rslidar_points -> /<side>/rslidar_points_leveled
-  2) pointcloud_preprocess 点云预处理(扬尘过滤+降采样+高度平滑) -> /<side>/leveled_filtered_smoothed
-  3) range_image_segmentation 边坡/沟壑检测 -> /<side>/ditch_cloud、/<side>/ditch_line
-  4) elevation_obstacle_detection 局部高程差障碍物检测 -> /<side>/elevation_obstacle/...（warning_fusion 障碍物来源）
-  5) warning_fusion       报警融合（/perception/{edge_warning,obstacle_warning,stop_command}
+  （点云调平已下沉到雷达驱动：lslidar 配置中的 pitch/roll/yaw 预处理，
+    驱动直接发布调平后的 /<side>/rslidar_points，不再启动 lidar_leveling 节点）
+  1) pointcloud_preprocess 点云预处理(扬尘过滤+降采样+高度平滑) -> /<side>/leveled_filtered_smoothed
+  2) range_image_segmentation 边坡/沟壑检测 -> /<side>/ditch_cloud、/<side>/ditch_line
+  3) elevation_obstacle_detection 局部高程差障碍物检测 -> /<side>/elevation_obstacle/...（warning_fusion 障碍物来源）
+  4) warning_fusion       报警融合（/perception/{edge_warning,obstacle_warning,stop_command}
                           契约三话题的唯一发布者）
-  6) rviz2 ×2             可视化        front.rviz / rear.rviz
+  5) rviz2 ×2             可视化        front.rviz / rear.rviz
 
 用法：
   cd <workspace>
@@ -127,26 +128,24 @@ def _launch_setup(context):
             actions.append(LogInfo(msg='[bringup] 数据源: lslidar_driver 雷达驱动（镭神，前后双雷达）'))
             actions.append(_include('lslidar_driver', 'lslidar_ls_double_launch.py'))
 
-    # ---------- 1~5) 感知链路 ----------
-    actions.append(LogInfo(msg='[bringup] 1/5 点云调平: lidar_leveling'))
-    actions.append(_include('lidar_leveling', 'lidar_leveling.launch.py'))
+    # ---------- 1~4) 感知链路（调平已在驱动内完成，输入 /<side>/rslidar_points） ----------
 
     # 点云预处理（扬尘过滤+降采样+高度平滑）→ /<side>/leveled_filtered_smoothed，
     # 是 elevation_obstacle_detection 与 range_image_segmentation 的输入。
-    actions.append(LogInfo(msg='[bringup] 2/5 点云预处理: pointcloud_preprocess'))
+    actions.append(LogInfo(msg='[bringup] 1/4 点云预处理: pointcloud_preprocess'))
     actions.append(_include('pointcloud_preprocess', 'pointcloud_preprocess.launch.py'))
 
-    actions.append(LogInfo(msg='[bringup] 3/5 边坡/沟壑检测: range_image_segmentation'))
+    actions.append(LogInfo(msg='[bringup] 2/4 边坡/沟壑检测: range_image_segmentation'))
     actions.append(_include('range_image_segmentation', 'range_image_segmentation.launch.py'))
 
     # 局部栅格高程差障碍物检测（warning_fusion 的障碍物来源）
-    actions.append(LogInfo(msg='[bringup] 4/5 障碍物检测: elevation_obstacle_detection'))
+    actions.append(LogInfo(msg='[bringup] 3/4 障碍物检测: elevation_obstacle_detection'))
     actions.append(_include('elevation_obstacle_detection', 'elevation_obstacle_detection.launch.py'))
 
-    actions.append(LogInfo(msg='[bringup] 5/5 报警融合: warning_fusion'))
+    actions.append(LogInfo(msg='[bringup] 4/4 报警融合: warning_fusion'))
     actions.append(_include('perception_common', 'warning_fusion.launch.py'))
 
-    # ---------- 6) 可视化 ----------
+    # ---------- 5) 可视化 ----------
     if is_true('start_rviz'):
         rviz_nodes = []
         for side, arg_name in (('front', 'front_rviz_config'), ('rear', 'rear_rviz_config')):

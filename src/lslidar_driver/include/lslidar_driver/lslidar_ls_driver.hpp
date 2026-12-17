@@ -25,6 +25,7 @@
 #include <cmath>
 #include <chrono>
 #include <deque>
+#include <std_msgs/msg/header.hpp>
 #include <std_msgs/msg/int64.hpp>
 
 namespace lslidar_driver {
@@ -118,6 +119,8 @@ namespace lslidar_driver {
         
         rclcpp::Publisher<std_msgs::msg::Int64>::SharedPtr packet_loss_pub_;
         rclcpp::Publisher<std_msgs::msg::String>::SharedPtr fault_code_pub_;
+        // 每帧发布一个轻量心跳（Header），状态监控据此判断数据流是否存活
+        rclcpp::Publisher<std_msgs::msg::Header>::SharedPtr heartbeat_pub_;
 
         rclcpp::Service<lslidar_msgs::srv::AngleDistortionCorrection>::SharedPtr angle_distortion_correction_service_;
         rclcpp::Service<lslidar_msgs::srv::FrameRate>::SharedPtr frame_rate_service_;
@@ -169,6 +172,7 @@ namespace lslidar_driver {
         pcl::PointCloud<PointXYZIRT>::Ptr point_cloud_xyzirt_;
         pcl::PointCloud<PointXYZIRT>::Ptr point_cloud_xyzirt_bak_;
         pcl::PointCloud<PointXYZIRT>::Ptr point_cloud_xyzirt_pub_;
+        sensor_msgs::msg::PointCloud2 compact_msg_;  // 跨帧复用的紧凑点云（x/y/z/intensity）
     };
     typedef PointXYZIRT VPoint;
     typedef LslidarLsDriver::LslidarLsDriverPtr LslidarLsDriverPtr;

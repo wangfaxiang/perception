@@ -26,6 +26,8 @@ colcon build --cmake-args -DCMAKE_BUILD_TYPE=Debug --packages-select range_image
 
 colcon build --cmake-args -DCMAKE_BUILD_TYPE=Debug --packages-select dust_filter
 
+colcon build --cmake-args -DCMAKE_BUILD_TYPE=Debug --packages-select elevation_obstacle_detection
+
 ```
 -------------------------------------------------------------------------------------------
 

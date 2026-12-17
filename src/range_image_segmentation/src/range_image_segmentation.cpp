@@ -8,7 +8,7 @@
  *           (距离自适应) 的近侧点 -> 沟壑边缘
  *   Rule 2: 水平相邻两格子，合并排序后找距离断点 -> 沟壑边缘(侧壁/横向边界)
  *   Rule 3: 垂直相邻两格子，合并排序后找距离断点 -> 沟壑边缘(近沿)
- *   Rule 4: 某列无沟壑时，取该列最上方有回波格子里最近的点 -> 悬崖边缘
+ *   Rule 4: 某列无沟壑时，取该列俯仰角最大(最接近水平)的地面点 -> 悬崖边缘(变坡点)
  *
  * 输入 : all_filter 点云 PointXYZI (ground_segmentation 输出: 地面 + 过滤后非地面)
  * 输出 : /<lidar_name>/ditch_cloud (PointCloud2, intensity: 255=沟壑, 60=悬崖)
@@ -90,12 +90,8 @@ public:
     // 折线滑动平均窗口大小（点数，居中窗口，自动取奇数；<=1 或 edge_smooth_enable=false 时不平滑）
     smooth_window_ = declare_parameter<int>("smooth_window", 5);
 
-    // 边缘折线分色阈值（仅用于 rviz 显示，不影响告警逻辑）：
-    //   < line_red_dist    红色
-    //   [line_red_dist, line_yellow_dist]  黄色
-    //   > line_yellow_dist 绿色
-    line_red_dist_ = declare_parameter<double>("line_red_dist", 1.6);
-    line_yellow_dist_ = declare_parameter<double>("line_yellow_dist", 1.8);
+    // 边缘折线颜色直接跟随告警等级（DANGER 红 / CAUTION 黄 / SAFE 绿），
+    // 判据与原始告警共用 edge_danger_dist / edge_caution_dist，不再单独设显示阈值。
     // 边缘折线最少点数：少于该值时只发布边缘点云与告警，不绘制折线
     line_min_points_ = declare_parameter<int>("line_min_points", 5);
 
@@ -230,15 +226,19 @@ private:
 
     // 输入点云统计离群点移除：剔除孤立噪声点（扬尘/杂波），
     // 避免它们在“距离连续”一维上形成假断点，被误判为沟壑/悬崖边缘。
-    if (outlier_mean_k_ > 0 && !cloud.empty()) {
-      pcl::StatisticalOutlierRemoval<pcl::PointXYZI> sor;
-      sor.setInputCloud(cloud.makeShared());
-      sor.setMeanK(outlier_mean_k_);
-      sor.setStddevMulThresh(outlier_std_mul_);
-      pcl::PointCloud<pcl::PointXYZI> cloud_filtered;
-      sor.filter(cloud_filtered);
-      cloud.swap(cloud_filtered);
-    }
+    // 已禁用：本节点输入 leveled_filtered_smoothed 在上游 pointcloud_preprocess
+    // 已做过一次 SOR；此处再按 std_mul=0.5 二次过滤，会把悬崖/变坡边缘的稀疏点
+    // 当成离群点删掉，使检测到的变坡点系统性偏里（实测删掉边缘约 0.08~0.1m）。
+    // 且 Rule 1~3（沟壑断点）已关闭，当前 Rule 4 不再需要这层去噪。
+    // if (outlier_mean_k_ > 0 && !cloud.empty()) {
+    //   pcl::StatisticalOutlierRemoval<pcl::PointXYZI> sor;
+    //   sor.setInputCloud(cloud.makeShared());
+    //   sor.setMeanK(outlier_mean_k_);
+    //   sor.setStddevMulThresh(outlier_std_mul_);
+    //   pcl::PointCloud<pcl::PointXYZI> cloud_filtered;
+    //   sor.filter(cloud_filtered);
+    //   cloud.swap(cloud_filtered);
+    // }
 
     const int cell_count = cols_ * rows_;
     std::vector<Cell> cells(cell_count);
@@ -340,31 +340,38 @@ private:
     //   }
     // }
 
-    // Rule 4: 无沟壑的列, 取最上方有回波格子里最近的点作为悬崖
+    // Rule 4: 无沟壑的列, 取该列俯仰角最大的地面点作为悬崖边缘(变坡点)。
+    // 修复三点：
+    //   1) 不再依赖 cell.front()——Rule 1 注释后格子从未按距离排序, front() 是
+    //      插入顺序的任意点, 导致检测点忽远忽近、甚至特别靠里;
+    //   2) 仰角过滤从"整列跳过"改为"逐点跳过": 仰角 > cliff_min_elev 的点
+    //      (障碍物/悬空物/远处近水平误判) 不参与选点, 但仍能取到其下方地面悬崖点;
+    //   3) 下坡地形中坡顶=该列地面俯仰角峰值, 取仰角最大点即最外侧变坡点,
+    //      而非"最近点"(最近点会系统性落在坡顶内侧)。
     for (int c = 0; c < cols_; ++c) {
       if (col_has_ditch[c]) {
         continue;
       }
-      int topmost = -1;
+      int best_id = -1;
+      double best_elev = -90.0;
       for (int r = 0; r < rows_; ++r) {
-        if (!cells[r * cols_ + c].empty()) {
-          topmost = r;
-          break;
+        for (const auto & entry : cells[r * cols_ + c]) {
+          const auto & p = points[entry.second];
+          const double elevation = std::asin(p.z / entry.first) * 180.0 / kPi;
+          if (elevation > cliff_min_elev_) {
+            continue;  // 跳过障碍物/悬空/远处近水平点
+          }
+          if (elevation > best_elev) {
+            best_elev = elevation;
+            best_id = entry.second;
+          }
         }
       }
-      if (topmost < 0) {
+      if (best_id < 0) {
         continue;
       }
-      const Cell & cell = cells[topmost * cols_ + c];  // Rule 1 后已按距离升序
-      const int id = cell.front().second;
-      // 过滤垂直角过大的悬崖点：远处近水平的点多为误判
-      const auto & p = points[id];
-      const double elevation = std::asin(p.z / cell.front().first) * 180.0 / kPi;
-      if (elevation > cliff_min_elev_) {
-        continue;
-      }
-      flagged[id] = 1;
-      is_cliff[id] = 1;
+      flagged[best_id] = 1;
+      is_cliff[best_id] = 1;
     }
 
     // ---- 过滤障碍物框内的边缘点：地面障碍物/推进梁会形成假断点，框内边缘点剔除 ----
@@ -557,11 +564,13 @@ private:
           }
         }
 
-        float r = 0.0f, g = 1.0f, b = 0.0f;  // 默认绿色（>1.8m）
-        if (min_hdist < line_red_dist_) {
-          r = 1.0f; g = 0.0f; b = 0.0f;       // <1.6m 红色
-        } else if (min_hdist <= line_yellow_dist_) {
-          r = 1.0f; g = 1.0f; b = 0.0f;       // 1.6~1.8m 黄色
+        // 折线颜色 = 该帧告警等级（与 publishEdgeWarning 同一判据，rviz 所见即告警）
+        const uint8_t level = edgeLevelForDistance(min_hdist);
+        float r = 0.0f, g = 1.0f, b = 0.0f;   // SAFE 绿色
+        if (level == dth_messages::msg::EdgeWarning::LEVEL_DANGER) {
+          r = 1.0f; g = 0.0f; b = 0.0f;        // DANGER 红色
+        } else if (level == dth_messages::msg::EdgeWarning::LEVEL_CAUTION) {
+          r = 1.0f; g = 1.0f; b = 0.0f;        // CAUTION 黄色
         }
 
         visualization_msgs::msg::Marker line;
@@ -663,16 +672,8 @@ private:
         min_dist = std::min(min_dist, static_cast<double>(std::hypot(p.x, p.y)));
       }
       msg.dist_to_edge_m = static_cast<float>(min_dist);
-      if (min_dist < edge_danger_dist_) {
-        msg.warning = true;
-        msg.level = dth_messages::msg::EdgeWarning::LEVEL_DANGER;
-      } else if (min_dist <= edge_caution_dist_) {
-        msg.warning = true;
-        msg.level = dth_messages::msg::EdgeWarning::LEVEL_CAUTION;
-      } else {
-        msg.warning = false;
-        msg.level = dth_messages::msg::EdgeWarning::LEVEL_SAFE;
-      }
+      msg.level = edgeLevelForDistance(min_dist);
+      msg.warning = (msg.level != dth_messages::msg::EdgeWarning::LEVEL_SAFE);  // 契约 §5.2
       RCLCPP_INFO_THROTTLE(get_logger(), *get_clock(), 2000,
                            "%s检测到边坡:最近距离=%.2f m（%zu个点）→ %s "
                            "（报警阈值 %.1f m / 停车阈值 %.1f m）",
@@ -785,6 +786,16 @@ private:
     }
   }
 
+  // 最近边缘水平距离 → 告警等级。折线着色与原始告警共用此判据，
+  // 阈值唯一真源为 perception_common/config/params.yaml 的
+  // edge_danger_dist / edge_caution_dist，保证 rviz 颜色与告警等级一致。
+  uint8_t edgeLevelForDistance(double dist) const
+  {
+    if (dist < edge_danger_dist_) return dth_messages::msg::EdgeWarning::LEVEL_DANGER;
+    if (dist <= edge_caution_dist_) return dth_messages::msg::EdgeWarning::LEVEL_CAUTION;
+    return dth_messages::msg::EdgeWarning::LEVEL_SAFE;
+  }
+
   // ---- 参数 ---- //
   double max_range_ = 12.0;
   double min_range_ = 0.2;
@@ -799,8 +810,6 @@ private:
   int cluster_min_points_ = 10;
   bool edge_smooth_enable_ = true;
   int smooth_window_ = 5;
-  double line_red_dist_ = 1.6;
-  double line_yellow_dist_ = 1.8;
   int line_min_points_ = 5;
   double horiz_min_ = -60.0;
   double horiz_max_ = 60.0;

@@ -13,11 +13,11 @@
   ros__parameters:
     # ---- 边坡（range_image_segmentation）----
     edge_caution_dist: 3.0      # 最近边界距离 ≤ 该值 → CAUTION（仅告警，不联动急停）
-    edge_danger_dist: 1.8       # 最近边界距离 < 该值 → DANGER（并联动 /perception/stop_command）
+    edge_danger_dist: 2.8       # 最近边界距离 < 该值 → DANGER（并联动 /perception/stop_command）
 
     # ---- 障碍物（cluster）----
-    obstacle_warn_dist: 3.0     # 最近障碍物距离 ≤ 该值才作为「威胁物」上报（超出视为未检出）
-    obstacle_danger_dist: 2.0   # 融合侧：威胁物距离 ≤ 该值 → 联动 /perception/stop_command
+    obstacle_warn_dist: 3.0    # 最近障碍物距离 ≤ 该值才作为「威胁物」上报（超出视为未检出）
+    obstacle_danger_dist: 2.6   # 融合侧：威胁物距离 ≤ 该值 → 联动 /perception/stop_command
 
 # ============ 共用融合节点（契约三话题唯一发布者）============
 # 订阅两类检测实例的单雷达原始告警:
@@ -32,7 +32,7 @@ warning_fusion:
     # ---- 契约话题（§4.1 冻结：不得增删改名）----
     edge_warning_topic: "/perception/edge_warning"
     obstacle_warning_topic: "/perception/obstacle_warning"
-    stop_command_topic: "/perception/stop_command"
+    stop_command_topic: "/perception/stop_command1"
 
     # ---- 原始告警来源（检测节点私有名空间，见各包 launch 的节点名）----
     front_edge_topic: "/range_image_segmentation_front/edge_warning_raw"
@@ -41,6 +41,15 @@ warning_fusion:
     # rear_obstacle_topic: "/cluster_rear/obstacle_warning_raw"
     front_obstacle_topic: "/elevation_obstacle_detection_front/obstacle_warning_raw"
     rear_obstacle_topic: "/elevation_obstacle_detection_rear/obstacle_warning_raw"
+
+    # ---- description 多目标展示（仅影响 /perception/stop_command 文案，不影响报警/急停判定）----
+    # 障碍物逐目标数据：检测实例发布的 boxs 话题（全部包围盒）。
+    # 按严重程度（停车 > 警告，同级距离近优先）排序后每侧最多展示
+    # stop_description_max_obstacles 条；空字符串 = 回退为原始告警单目标。
+    # 边坡不受条数参数限制：前/后各最多一条，触发（CAUTION/DANGER）即必显。
+    front_boxs_topic: "/front/elevation_obstacle/boxs"
+    rear_boxs_topic: "/rear/elevation_obstacle/boxs"
+    stop_description_max_obstacles: 3
 
     # 无目标帧的 frame_id（边坡为标量距离；无障碍物时坐标恒 0.0、距离 999.0）
     # 有障碍物时保留胜出侧的雷达帧 frame_id（位置即该雷达系坐标）

@@ -7,7 +7,7 @@
 #   高度平滑点云 /front|rear/leveled_filtered_smoothed（elevation_obstacle_detection 输入）
 #
 # 与 ransac_ground_filter 的差异：本节点「全量」处理，不做地面/非地面分割。
-# 四步均可独立开关，参数全部可配置。
+# 四步均可独立开关；扬尘过滤还可叠加基于强度的过滤（enable_intensity_filter），参数全部可配置。
 #
 # 前/后两颗雷达各启动一个节点实例，通过 lidar_name 区分。
 
@@ -15,7 +15,7 @@
 pointcloud_preprocess_front:
   ros__parameters:
     lidar_name: "front"
-    input_topic: "/front/rslidar_points_leveled"            # 订阅：调平后点云
+    input_topic: "/front/rslidar_points"            # 订阅：调平后点云
     output_topic: "/front/leveled_filtered_smoothed"        # 发布：高度平滑后点云（障碍物检测输入）
     dust_filtered_topic: "/front/leveled_dust_filtered"     # 发布：除尘后点云
     downsampled_topic: "/front/leveled_downsampled"         # 发布：降采样后点云
@@ -23,12 +23,20 @@ pointcloud_preprocess_front:
 
     # ---- 扬尘过滤（单帧球坐标网格密度法，全量）----
     enable_dust_filter: true
-    dust_filter_horiz_angle_resolution: 2.0   # 水平角分辨率（°）
-    dust_filter_vert_angle_resolution: 2.0    # 垂直角分辨率（°）
-    dust_filter_range_resolution: 0.2         # 近处基准距离分辨率（m）
-    dust_filter_range_growth: 0.02            # bin 宽随距离线性增长率（每米增加 0.02m）
-    dust_filter_min_density: 50                # 网格内点数 < 该阈值 → 判为扬尘剔除（当前帧+历史帧累积）
-    dust_filter_history_frames: 0           # 额外累积的历史帧数，共 history+1 帧参与密度统计
+    dust_filter_horiz_angle_resolution: 0.5
+    dust_filter_vert_angle_resolution: 0.5
+    dust_filter_range_resolution: 0.05
+    dust_filter_range_growth: 0.02
+    dust_filter_min_density: 8
+    dust_filter_history_frames: 0
+
+    # ---- 强度过滤（低强度点判为扬尘/弱反射噪声剔除，可独立开关，位于密度过滤之前）----
+    enable_intensity_filter: true
+    intensity_threshold: 5.0              # 强度低于该值的点剔除（与雷达 intensity 量纲一致，float32）
+    intensity_connect_radius: 0.05         # 低强度点连通半径（m），半径内存在其他低强度点则连通成团
+    intensity_min_cluster_size: 100         # 成团最小点数，连通分量 >= 该值才把邻域内所有点一并剔除（膨胀）
+    intensity_protect_azimuth_deg: 60.0    # 保护区域：|水平角| >= 该值（视场边缘两侧）不做强度过滤
+    intensity_protect_elevation_deg: -24.0 # 保护区域：垂直角 <= 该值（最朝下的近处地面）不做强度过滤
 
     # ---- 降采样 ----
     enable_downsample: true
@@ -39,15 +47,42 @@ pointcloud_preprocess_front:
     outlier_mean_k: 15                        # 统计离群点过滤近邻数
     outlier_std_mul: 1.5                      # 标准差倍数阈值
 
-    # ---- 高度平滑（水平邻域高度平均）----
+    # ---- 高度平滑（双边滤波：水平 k 近邻 + 空间/高度差双高斯加权，保边）----
     enable_smooth: true
-    smooth_k_neighbors: 8                    # 水平 k 近邻高度平均的邻居数
+    smooth_k_neighbors: 24                    # 水平 k 近邻搜索的邻居数
+    smooth_spatial_sigma: 0.4                # 空间距离核 σ_s（m），<=0 不加空间权重（仅由 kNN 限定邻域）
+    smooth_height_sigma: 0.12                # 高度差核 σ_r（m），<=0 退化为普通均值；取小于最小可检凸起高度
+
+    # ---- 地面平面分割 + range image 聚类除尘（LEGO-LOAM 式，更彻底，替代上述密度法除尘与强度过滤）----
+    enable_ground_cluster_filter: false     # 总开关：true 时启用本方案，替代密度法除尘与强度过滤
+    non_ground_topic: "/front/leveled_non_ground"             # 发布：非地面点云（平面分割后）
+    removed_cluster_topic: "/front/leveled_removed_clusters"  # 发布：被删除小簇（红色，rviz 对比）
+    clean_cloud_topic: "/front/leveled_clean_cloud"           # 发布：拼接点云（地面 + 去灰尘非地面，保留 intensity）
+
+    # 第1步：平面拟合（只取近距离点 + 狠降采样，仅为计算地面效率，后续仍用全量点云）
+    ground_fit_max_range: 8.0               # 只取该距离(m)以内的点做平面拟合；非地面区分/聚类同此距离上限
+    ground_fit_leaf_size: 0.2               # 平面拟合前降采样边长(m)，越大越快
+    ground_fit_distance_threshold: 0.05     # RANSAC 平面拟合距离阈值(m)
+    ground_fit_normal_eps_deg: 30.0         # 平面法向量与 z 轴夹角上限(度)
+    # 第2步：非地面区分
+    ground_plane_thickness: 0.10            # 地面厚度(m)：|点到平面距离| <= 该值判为地面点
+    # 第3步：range image 投影分辨率（像素值为 range）
+    seg_vertical_scans: 128                 # 垂直方向行数
+    seg_horizontal_scans: 1800              # 水平方向列数（FOV 内）
+    # 垂直角范围须与实际「调平后」点云的 elev 分布匹配；当前 lidar_leveling pitch=25 实测约 [-37,-2]°
+    seg_vertical_angle_bottom_deg: -40.0    # 垂直角下限(度)
+    seg_vertical_angle_top_deg: 0.0         # 垂直角上限(度)
+    seg_horizontal_fov_deg: 150.0           # 水平 FOV(度)：实测 azim 约 [-66,+67]°
+    # 第4步：聚类角度判据（上下左右相邻像素）
+    seg_theta_deg: 10.0                     # 距离夹角阈值(度)：越大越易断开(分割越细)，越小越易连通
+    # 第5步：小簇删除
+    seg_min_points: 30                      # 簇点数小于该值删除
 
 # ============ 后雷达 (rear) ============
 pointcloud_preprocess_rear:
   ros__parameters:
     lidar_name: "rear"
-    input_topic: "/rear/rslidar_points_leveled"
+    input_topic: "/rear/rslidar_points"
     output_topic: "/rear/leveled_filtered_smoothed"
     dust_filtered_topic: "/rear/leveled_dust_filtered"
     downsampled_topic: "/rear/leveled_downsampled"
@@ -55,12 +90,20 @@ pointcloud_preprocess_rear:
 
     # ---- 扬尘过滤（单帧球坐标网格密度法，全量）----
     enable_dust_filter: true
-    dust_filter_horiz_angle_resolution: 2.0
-    dust_filter_vert_angle_resolution: 2.0
-    dust_filter_range_resolution: 0.2
+    dust_filter_horiz_angle_resolution: 0.5
+    dust_filter_vert_angle_resolution: 0.5
+    dust_filter_range_resolution: 0.05
     dust_filter_range_growth: 0.02
-    dust_filter_min_density: 50
+    dust_filter_min_density: 8
     dust_filter_history_frames: 0
+
+    # ---- 强度过滤（低强度点判为扬尘/弱反射噪声剔除，可独立开关，位于密度过滤之前）----
+    enable_intensity_filter: true
+    intensity_threshold: 5.0
+    intensity_connect_radius: 0.05
+    intensity_min_cluster_size: 100
+    intensity_protect_azimuth_deg: 60.0
+    intensity_protect_elevation_deg: -24.0
 
     # ---- 降采样 ----
     enable_downsample: true
@@ -71,6 +114,33 @@ pointcloud_preprocess_rear:
     outlier_mean_k: 15
     outlier_std_mul: 1.5
 
-    # ---- 高度平滑（水平邻域高度平均）----
+    # ---- 高度平滑（双边滤波：水平 k 近邻 + 空间/高度差双高斯加权，保边）----
     enable_smooth: true
-    smooth_k_neighbors: 8
+    smooth_k_neighbors: 24
+    smooth_spatial_sigma: 0.4
+    smooth_height_sigma: 0.12
+
+    # ---- 地面平面分割 + range image 聚类除尘（LEGO-LOAM 式，更彻底，替代上述密度法除尘与强度过滤）----
+    enable_ground_cluster_filter: false     # 总开关：true 时启用本方案，替代密度法除尘与强度过滤
+    non_ground_topic: "/rear/leveled_non_ground"             # 发布：非地面点云（平面分割后）
+    removed_cluster_topic: "/rear/leveled_removed_clusters"  # 发布：被删除小簇（红色，rviz 对比）
+    clean_cloud_topic: "/rear/leveled_clean_cloud"           # 发布：拼接点云（地面 + 去灰尘非地面，保留 intensity）
+
+    # 第1步：平面拟合（只取近距离点 + 狠降采样，仅为计算地面效率，后续仍用全量点云）
+    ground_fit_max_range: 8.0               # 只取该距离(m)以内的点做平面拟合；非地面区分/聚类同此距离上限
+    ground_fit_leaf_size: 0.2               # 平面拟合前降采样边长(m)，越大越快
+    ground_fit_distance_threshold: 0.05     # RANSAC 平面拟合距离阈值(m)
+    ground_fit_normal_eps_deg: 30.0         # 平面法向量与 z 轴夹角上限(度)
+    # 第2步：非地面区分
+    ground_plane_thickness: 0.05            # 地面厚度(m)：|点到平面距离| <= 该值判为地面点
+    # 第3步：range image 投影分辨率（像素值为 range）
+    seg_vertical_scans: 128                 # 垂直方向行数（与 128 线匹配；设 256 会隔行、4 邻域断连导致单点簇）
+    seg_horizontal_scans: 1200              # 水平方向列数（FOV 内）
+    # 垂直角范围须与实际「调平后」点云的 elev 分布匹配；当前 lidar_leveling pitch=40 实测约 [-52,-9]°
+    seg_vertical_angle_bottom_deg: -55.0    # 垂直角下限(度)
+    seg_vertical_angle_top_deg: -5.0        # 垂直角上限(度)
+    seg_horizontal_fov_deg: 120.0           # 水平 FOV(度)：实测 azim 约 [-73,+73]°
+    # 第4步：聚类角度判据（上下左右相邻像素）
+    seg_theta_deg: 20.0                     # 距离夹角阈值(度)：越大越易断开(分割越细)，越小越易连通；60 会把点打散成单点簇
+    # 第5步：小簇删除
+    seg_min_points: 150                       # 簇点数小于该值删除

@@ -57,7 +57,7 @@ def generate_launch_description():
                               namespace='front',
                               parameters=[{
                                   'lidar_name': 'front',
-                                  'input_topic': 'rslidar_points',
+                                  'input_topic': 'lidar_heartbeat',
                                   'status_topic': 'lidar_status',
                               }],
                               output='screen')
@@ -68,7 +68,7 @@ def generate_launch_description():
                              namespace='rear',
                              parameters=[{
                                  'lidar_name': 'rear',
-                                 'input_topic': 'rslidar_points',
+                                 'input_topic': 'lidar_heartbeat',
                                  'status_topic': 'lidar_status',
                              }],
                              output='screen')

@@ -34,7 +34,7 @@ elevation_obstacle_detection_front:
     height_threshold: 0.15   # 相对局部地面高度差阈值(m)
     step_threshold: 0.15    # DEM 相邻格阶跃阈值(m)：点比 4 邻域最低地面高出该值才判障碍物
     cluster_tolerance: 0.5   # 欧氏聚类距离容差(m)
-    min_cluster_size: 15     # 每簇最少点数
+    min_cluster_size: 5      # 每簇最少点数
     max_cluster_size: 100000 # 每簇最多点数
     publish_ground_grid: true  # 是否发布局部参考地面栅格点云（调试用）
 
@@ -72,7 +72,7 @@ elevation_obstacle_detection_rear:
     height_threshold: 0.15
     step_threshold: 0.15
     cluster_tolerance: 0.5
-    min_cluster_size: 15
+    min_cluster_size: 5
     max_cluster_size: 100000
     publish_ground_grid: true
 

@@ -3,7 +3,7 @@
  * @brief 雷达数据流监测节点：订阅雷达点云话题，周期发布 LidarStatus，
  *        跟踪雷达是否有数据 / 是否断流（网线断开、电源故障等）。
  *
- * 输入  ：点云话题（默认 rslidar_points，挂节点 namespace 下）
+ * 输入  ：驱动心跳话题（默认 lidar_heartbeat，std_msgs/Header，挂节点 namespace 下）
  * 输出  ：lidar_status_monitor/msg/LidarStatus（默认 lidar_status，挂节点 namespace 下）
  *
  * 判据  ：自上次收到点云起，超过 timeout_s 秒未再收到 -> STATE_TIMEOUT（断流）；
@@ -13,7 +13,7 @@
  */
 
 #include <rclcpp/rclcpp.hpp>
-#include <sensor_msgs/msg/point_cloud2.hpp>
+#include <std_msgs/msg/header.hpp>
 #include <lidar_status_monitor/msg/lidar_status.hpp>
 
 #include <chrono>
@@ -23,7 +23,7 @@
 class LidarStatusMonitorNode : public rclcpp::Node
 {
 public:
-  using PointCloud2 = sensor_msgs::msg::PointCloud2;
+  using Heartbeat = std_msgs::msg::Header;
   using LidarStatus = lidar_status_monitor::msg::LidarStatus;
 
   explicit LidarStatusMonitorNode(const rclcpp::NodeOptions & options = rclcpp::NodeOptions())
@@ -32,7 +32,7 @@ public:
     last_state_(LidarStatus::STATE_UNKNOWN)
   {
     this->declare_parameter<std::string>("lidar_name", "lidar");
-    this->declare_parameter<std::string>("input_topic", "rslidar_points");
+    this->declare_parameter<std::string>("input_topic", "lidar_heartbeat");
     this->declare_parameter<std::string>("status_topic", "lidar_status");
     this->declare_parameter<std::string>("frame_id", "base_link");
     this->declare_parameter<double>("timeout_s", 1.0);
@@ -45,10 +45,11 @@ public:
     this->get_parameter("timeout_s", timeout_s_);
     this->get_parameter("publish_hz", publish_hz_);
 
-    // 镭神 LS 驱动以默认可靠 QoS(10) 发布点云，订阅端必须一致（不能用 best_effort/SensorDataQoS）
-    sub_ = this->create_subscription<PointCloud2>(
-      input_topic_, rclcpp::QoS(10),
-      [this](const PointCloud2::SharedPtr msg) { this->onCloud(msg); });
+    // 只订阅驱动每帧发布的 16 B 心跳（Header），不再接收 4.6 MB 的整帧点云：
+    // 「数据流是否存活」的判断语义不变，省掉每帧点云的接收与反序列化开销。
+    sub_ = this->create_subscription<Heartbeat>(
+      input_topic_, rclcpp::SensorDataQoS(),
+      [this](const Heartbeat::SharedPtr msg) { this->onHeartbeat(msg); });
 
     pub_ = this->create_publisher<LidarStatus>(status_topic_, 10);
 
@@ -64,7 +65,7 @@ public:
   }
 
 private:
-  void onCloud(const PointCloud2::SharedPtr /*msg*/)
+  void onHeartbeat(const Heartbeat::SharedPtr /*msg*/)
   {
     last_receive_time_ = this->now();
     if (!has_data_) {
@@ -120,7 +121,7 @@ private:
   uint8_t last_state_{LidarStatus::STATE_UNKNOWN};
   rclcpp::Time last_receive_time_{0, 0, RCL_ROS_TIME};
 
-  rclcpp::Subscription<PointCloud2>::SharedPtr sub_;
+  rclcpp::Subscription<Heartbeat>::SharedPtr sub_;
   rclcpp::Publisher<LidarStatus>::SharedPtr pub_;
   rclcpp::TimerBase::SharedPtr timer_;
 };

@@ -48,14 +48,18 @@ cluster_rear  (障碍物)   ─► /cluster_rear/obstacle_warning_raw        ┘
 
 1. **候选 1 边坡**：融合等级 == `LEVEL_DANGER`；`reason=REASON_EDGE_DANGER(4)`，
    `confidence = clamp(1 − d/edge_danger_dist, 0.5, 1)`。
+   `description` 中边坡行前/后各最多一条：`CAUTION`/`DANGER` 触发即显示，
+   **不受障碍物条数参数限制**，格式 `级别-前/后边坡距离X米(报警阈值A,停车阈值B)`。
 2. **候选 2 障碍物**：`detected=true` 且 `dist_m ≤ obstacle_danger_dist`；
    `reason` = `obstacle_type`（1 人员 / 2 车辆 / 3 其他），confidence 同式换算。
-   `description` 统一为 `级别-方位触发源距离X米`（级别=停车/警告/正常；障碍物方位=前雷达左前/前/右前、
-   后雷达左后/后/右后；边坡方位只区分前/后；触发源=障碍物/边坡），如 `停车-左前障碍物距离1米`、`警告-后边坡距离3米`。
+   `description` 中障碍物行来自检测实例 `boxs` 话题的全部包围盒（旋转矩形到雷达的最近距离），
+   按严重程度（停车 > 警告，同级距离近优先）排序，每侧最多 `stop_description_max_obstacles` 条；
+   `boxs` 未配置/断流时回退为原始告警的单目标。
 3. 两个候选**各自独立消抖**（连续 `stop_debounce_frames` 帧**原始告警**成立；按来源帧序号计数，
    不按采样周期——本节点会复用最近一帧最长 `source_timeout_s`，按周期计数会让单帧毛刺蒙混过关）。
 4. 合并：`reason` 取数值最小者（= 优先级最高：**人员 1 > 车辆 2 > 其他 3 > 边坡 4**），
-   `confidence` / `description` 与胜出候选同源。
+   `confidence` 与胜出候选同源；`description` 列出**所有**达到告警/停车阈值的目标
+   （单行空格分隔，级别按各目标实时距离判定，不跟随 stop 消抖/滞回电平）。
    契约未规定两类同时成立时如何取舍，此处按 §5.1 枚举数值顺序（与 §3.1 的类别优先一致）取最严者，
    属实现选择。
 5. **回退不消抖**：风险消失后下一周期立即发 `stop=false`（`reason=0`、`confidence=0.0`、
@@ -80,9 +84,10 @@ cluster_rear  (障碍物)   ─► /cluster_rear/obstacle_warning_raw        ┘
 | `obstacle_danger_dist` | 2.0 | 障碍物急停阈值（米）——仅融合节点用 |
 
 `warning_fusion` 段：话题（`edge_warning_topic` / `obstacle_warning_topic` / `stop_command_topic`）、
-来源（`front/rear_edge_topic`、`front/rear_obstacle_topic`）、`frame_id`（`base_link`）、
-`heartbeat_hz`（10.0）、`source_timeout_s`（0.5）、`stop_on_danger`（true）、
-`stop_debounce_frames`（2）、运动方向镜像四项（仅日志标注）。
+来源（`front/rear_edge_topic`、`front/rear_obstacle_topic`、`front/rear_boxs_topic`）、
+`frame_id`（`base_link`）、`heartbeat_hz`（10.0）、`source_timeout_s`（0.5）、`stop_on_danger`（true）、
+`stop_debounce_frames`（2）、`stop_description_max_obstacles`（3，description 每侧障碍物条数上限）、
+运动方向镜像四项（仅日志标注）。
 
 > ⚠️ **Galactic 实测坑**：参数文件里的键优先于命令行 `-p`。想临时改值必须另写参数文件
 > （`.vscode/launch.json` 的调试配置因此把节点 `__node:=` 改成调试名，让文件里的节点专属段不生效）。

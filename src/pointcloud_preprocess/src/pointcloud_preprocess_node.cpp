@@ -8,14 +8,24 @@
  * 流程（全量处理，不做地面/非地面分割）:
  *   1) 订阅调平后点云 /<lidar>/rslidar_points_leveled
  *   2) 全量扬尘过滤：单帧球坐标网格密度法（参考 ransac 的 applyDustFilter），
- *      网格内点数 < dust_filter_min_density 判为扬尘，整格剔除
- *   3) 体素降采样（VoxelGrid，leaf_size 可配置）
+ *      网格内点数 < dust_filter_min_density 判为扬尘，整格剔除；
+ *      可选叠加强度过滤：强度 < intensity_threshold 的点判为扬尘/弱反射噪声剔除
+ *   3) 体素降采样（leaf_size 可配置，体素质心 + 强度均值）
  *   4) 统计离群点过滤（StatisticalOutlierRemoval，剔除孤立噪点/扬尘残留）
- *   5) 水平邻域高度平均平滑（参考 ransac 的 smoothHeightCloud，k 近邻可配置）
+ *   5) 双边滤波高度平滑：水平 k 近邻 + 高度差/空间双高斯加权，保边平滑
+ *      （平滑地面、保留石头等凸起的高度与边缘）
  *   发布三个中间产物话题：
  *     /<lidar>/leveled_dust_filtered    除尘后点云
  *     /<lidar>/leveled_downsampled      降采样后点云
  *     /<lidar>/leveled_filtered_smoothed 高度平滑后点云（elevation_obstacle_detection 输入）
+ *
+ * 性能设计:
+ *   - 扬尘计数/体素累加用开放寻址的扁平哈希表，generation 标记跨帧复用（免清零、免节点分配）
+ *   - 扬尘判定与体素质心累加合并在同一遍扫描中，取消除尘云 gather 拷贝与 PCL VoxelGrid 往返
+ *   - PCL 只处理降采样后的小点云（SOR/平滑），全分辨率的 14 万点不再进 PCL
+ *   - 中间/调试话题只在有订阅者时发布（0 订阅时跳过拷贝、序列化与格式转换）
+ *   - 无降采样时回退到整帧路径：除尘关闭则零拷贝直通，is_dense=true 时跳过 removeNaN
+ *   - 平滑阶段的 kdtree 与工作缓冲跨帧复用，避免每帧数 MB 分配造成的缺页开销
  */
 
 #include <rclcpp/rclcpp.hpp>
@@ -29,12 +39,18 @@
 #include <pcl/filters/statistical_outlier_removal.h>
 #include <pcl/filters/voxel_grid.h>
 #include <pcl/kdtree/kdtree_flann.h>
+#include <pcl/segmentation/sac_segmentation.h>
+
+#include <Eigen/Core>
+#include <Eigen/Geometry>
 
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <deque>
+#include <limits>
+#include <memory>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -44,12 +60,12 @@ namespace
 {
 constexpr double kDeg2Rad = M_PI / 180.0;
 
-// ---- 扬尘过滤（单帧网格密度法）球坐标 bin 编码（参考 ransac 实现）----
+// ---- 球坐标 / 体素 bin 编码（三轴各 21 位，负值经掩码按补码保存）----
 constexpr std::int64_t kAxisMask = 0x1FFFFF;
 constexpr int kAxisBits = 21;
-constexpr std::int64_t kInvalidKey = -1;  // encodeBins 结果恒 >= 0，用 -1 表示无效点
+constexpr std::int64_t kInvalidKey = -1;  // 无效点（非有限值）
+constexpr std::int64_t kEmptyKey = -2;    // 扁平哈希表的空槽标记
 
-// 三个整数 bin 编码进 int64（负 bin 经掩码按补码保存，邻域正确）
 inline std::int64_t encodeBins(std::int64_t ia, std::int64_t ie, std::int64_t ir)
 {
   return ((ia & kAxisMask) << (2 * kAxisBits)) |
@@ -57,30 +73,181 @@ inline std::int64_t encodeBins(std::int64_t ia, std::int64_t ie, std::int64_t ir
          (ir & kAxisMask);
 }
 
-// 按索引逐字节抽取点云子集，完整保留 intensity/ring/time 等原始字段
-sensor_msgs::msg::PointCloud2 buildCloudFromIndices(
-  const sensor_msgs::msg::PointCloud2 & src, const std::vector<std::size_t> & indices)
+inline std::uint64_t hashKey(std::int64_t key)
 {
-  sensor_msgs::msg::PointCloud2 out;
-  out.header = src.header;
-  out.height = 1;
-  out.width = static_cast<std::uint32_t>(indices.size());
-  out.fields = src.fields;
-  out.is_bigendian = src.is_bigendian;
-  out.point_step = src.point_step;
-  out.row_step = out.point_step * static_cast<std::uint32_t>(indices.size());
-  out.is_dense = src.is_dense;
-  out.data.resize(out.row_step);
-  if (!indices.empty()) {
-    const std::uint8_t * src_data = src.data.data();
-    std::uint8_t * dst_data = out.data.data();
-    for (std::size_t k = 0; k < indices.size(); ++k) {
-      std::memcpy(dst_data + k * out.point_step,
-                  src_data + indices[k] * src.point_step,
-                  src.point_step);
+  std::uint64_t h = static_cast<std::uint64_t>(key);
+  h ^= h >> 33;
+  h *= 0xff51afd7ed558ccdULL;
+  h ^= h >> 33;
+  return h;
+}
+
+// 扁平开放寻址计数表（key -> count），用 generation 标记跨帧复用，无需每帧清零。
+class FlatCounter
+{
+public:
+  void ensureCapacity(std::size_t expected)
+  {
+    std::size_t need = 16;
+    while (need < expected * 2) need <<= 1;
+    if (entries_.size() < need) entries_.resize(need);
+  }
+
+  void resetFrame()
+  {
+    ++gen_;
+    if (gen_ == 0) {  // 回绕：整体失效，重新开始
+      for (auto & e : entries_) {
+        e.key = kEmptyKey;
+        e.gen = 0;
+        e.count = 0;
+      }
+      gen_ = 1;
     }
   }
-  return out;
+
+  void add(std::int64_t key)
+  {
+    const std::size_t mask = entries_.size() - 1;
+    std::size_t idx = static_cast<std::size_t>(hashKey(key)) & mask;
+    for (std::size_t probes = 0; probes <= entries_.size(); ++probes) {
+      Entry & e = entries_[idx];
+      if (e.gen == gen_) {
+        if (e.key == key) {
+          ++e.count;
+          return;
+        }
+      } else {
+        e.gen = gen_;
+        e.key = key;
+        e.count = 1;
+        return;
+      }
+      idx = (idx + 1) & mask;
+    }
+  }
+
+  std::uint32_t find(std::int64_t key) const
+  {
+    const std::size_t mask = entries_.size() - 1;
+    std::size_t idx = static_cast<std::size_t>(hashKey(key)) & mask;
+    for (std::size_t probes = 0; probes <= entries_.size(); ++probes) {
+      const Entry & e = entries_[idx];
+      if (e.gen != gen_) return 0;
+      if (e.key == key) return e.count;
+      idx = (idx + 1) & mask;
+    }
+    return 0;
+  }
+
+private:
+  struct Entry
+  {
+    std::int64_t key{kEmptyKey};
+    std::uint32_t count{0};
+    std::uint32_t gen{0};
+  };
+  std::vector<Entry> entries_;
+  std::uint32_t gen_{1};
+};
+
+// 体素累加表（世界坐标体素 key -> 质心累加），同样用 generation 跨帧复用。
+class VoxelAccumulator
+{
+public:
+  struct Cell
+  {
+    std::int64_t key{kEmptyKey};
+    float sx{0.0f}, sy{0.0f}, sz{0.0f}, si{0.0f};
+    std::uint32_t n{0};
+    std::uint32_t gen{0};
+  };
+
+  void ensureCapacity(std::size_t expected)
+  {
+    std::size_t need = 1024;
+    while (need < expected) need <<= 1;
+    if (entries_.size() < need) entries_.resize(need);
+  }
+
+  void resetFrame()
+  {
+    ++gen_;
+    if (gen_ == 0) {
+      for (auto & e : entries_) {
+        e.key = kEmptyKey;
+        e.gen = 0;
+        e.n = 0;
+      }
+      gen_ = 1;
+    }
+    used_.clear();
+  }
+
+  void add(std::int64_t key, float x, float y, float z, float intensity)
+  {
+    const std::size_t mask = entries_.size() - 1;
+    std::size_t idx = static_cast<std::size_t>(hashKey(key)) & mask;
+    for (std::size_t probes = 0; probes <= entries_.size(); ++probes) {
+      Cell & c = entries_[idx];
+      if (c.gen == gen_) {
+        if (c.key == key) {
+          c.sx += x;
+          c.sy += y;
+          c.sz += z;
+          c.si += intensity;
+          ++c.n;
+          return;
+        }
+      } else {
+        c.gen = gen_;
+        c.key = key;
+        c.sx = x;
+        c.sy = y;
+        c.sz = z;
+        c.si = intensity;
+        c.n = 1;
+        used_.push_back(idx);
+        return;
+      }
+      idx = (idx + 1) & mask;
+    }
+  }
+
+  const std::vector<std::size_t> & used() const {return used_;}
+  const Cell & cell(std::size_t idx) const {return entries_[idx];}
+  std::size_t size() const {return used_.size();}
+
+private:
+  std::vector<Cell> entries_;
+  std::vector<std::size_t> used_;
+  std::uint32_t gen_{1};
+};
+
+// 按索引逐字节填充点云子集，完整保留输入字段（调试/无降采样回退路径用）。
+void fillCloudFromIndices(
+  const sensor_msgs::msg::PointCloud2 & src, const std::vector<std::size_t> & indices,
+  sensor_msgs::msg::PointCloud2 & output)
+{
+  output.header = src.header;
+  output.height = 1;
+  output.width = static_cast<std::uint32_t>(indices.size());
+  output.fields = src.fields;
+  output.is_bigendian = src.is_bigendian;
+  output.point_step = src.point_step;
+  output.row_step = output.point_step * output.width;
+  output.is_dense = src.is_dense;
+  output.data.resize(output.row_step);
+  if (!indices.empty()) {
+    const std::uint8_t * src_data = src.data.data();
+    std::uint8_t * dst_data = output.data.data();
+    for (std::size_t k = 0; k < indices.size(); ++k) {
+      std::memcpy(
+        dst_data + k * output.point_step,
+        src_data + indices[k] * output.point_step,
+        output.point_step);
+    }
+  }
 }
 }  // namespace
 
@@ -102,6 +269,9 @@ public:
       "dust_filtered_topic", prefix + "/leveled_dust_filtered");
     downsampled_topic_ = declare_parameter<std::string>(
       "downsampled_topic", prefix + "/leveled_downsampled");
+    // 被强度+连通性过滤剔除的点云（调试用，默认 /<lidar>/leveled_intensity_filtered_out）
+    intensity_filtered_out_topic_ = declare_parameter<std::string>(
+      "intensity_filtered_out_topic", prefix + "/leveled_intensity_filtered_out");
     // 输出 frame_id：为空则沿用输入点云的 frame_id
     frame_id_ = declare_parameter<std::string>("frame_id", "");
 
@@ -122,6 +292,64 @@ public:
       declare_parameter<int>("dust_filter_history_frames", 1);
     if (dust_filter_history_frames_ < 0) dust_filter_history_frames_ = 0;
 
+    // ---- 强度过滤（低强度点判为扬尘/弱反射噪声剔除，位于密度过滤之前）----
+    enable_intensity_filter_ =
+      declare_parameter<bool>("enable_intensity_filter", false);
+    intensity_threshold_ = declare_parameter<double>("intensity_threshold", 0.0);
+    // 低强度点连通半径：半径内存在其他低强度点则连通成团，整团（含邻域边缘）剔除
+    intensity_connect_radius_ =
+      declare_parameter<double>("intensity_connect_radius", 0.10);
+    // 成团最小点数：连通分量 >= 该值才执行邻域膨胀；孤立低强度点仅删自身
+    intensity_min_cluster_size_ =
+      declare_parameter<int>("intensity_min_cluster_size", 2);
+    if (intensity_connect_radius_ <= 0.0) intensity_connect_radius_ = 0.10;
+    if (intensity_min_cluster_size_ < 2) intensity_min_cluster_size_ = 2;
+    // 保护区域：这些角度范围内的点不做强度过滤（防误删掠射回波弱的地面/边缘）
+    intensity_protect_azimuth_deg_ =
+      declare_parameter<double>("intensity_protect_azimuth_deg", 60.0);
+    intensity_protect_elevation_deg_ =
+      declare_parameter<double>("intensity_protect_elevation_deg", -24.0);
+
+    // ---- 地面平面分割 + range image 聚类除尘（LEGO-LOAM 式，更彻底）----
+    // 开启后替代上面的密度法除尘与强度过滤：先 RANSAC 拟合地面平面区分非地面，
+    // 再把非地面点投影成 range image 做角度判据聚类，删除点数不足的小簇（扬尘）。
+    enable_ground_cluster_filter_ =
+      declare_parameter<bool>("enable_ground_cluster_filter", false);
+    non_ground_topic_ = declare_parameter<std::string>(
+      "non_ground_topic", prefix + "/leveled_non_ground");
+    removed_cluster_topic_ = declare_parameter<std::string>(
+      "removed_cluster_topic", prefix + "/leveled_removed_clusters");
+    // 拼接后点云：地面点 + 去灰尘后的非地面点（保留原始字段，含 intensity）
+    clean_cloud_topic_ = declare_parameter<std::string>(
+      "clean_cloud_topic", prefix + "/leveled_clean_cloud");
+    // 平面拟合：只取该距离(m)以内的点 + 狠降采样（仅为计算地面效率，后续仍用全量点云）
+    ground_fit_max_range_ = declare_parameter<double>("ground_fit_max_range", 8.0);
+    ground_fit_leaf_size_ = declare_parameter<double>("ground_fit_leaf_size", 0.2);
+    ground_fit_distance_threshold_ =
+      declare_parameter<double>("ground_fit_distance_threshold", 0.05);
+    ground_fit_normal_eps_deg_ =
+      declare_parameter<double>("ground_fit_normal_eps_deg", 30.0);
+    // 地面厚度：|点到平面距离| <= 该值判为地面点，否则为非地面点
+    ground_plane_thickness_ =
+      declare_parameter<double>("ground_plane_thickness", 0.10);
+    // range image 分辨率与角度范围
+    seg_vertical_scans_ = declare_parameter<int>("seg_vertical_scans", 128);
+    seg_horizontal_scans_ = declare_parameter<int>("seg_horizontal_scans", 1800);
+    seg_vertical_angle_bottom_deg_ =
+      declare_parameter<double>("seg_vertical_angle_bottom_deg", -25.0);
+    seg_vertical_angle_top_deg_ =
+      declare_parameter<double>("seg_vertical_angle_top_deg", 25.0);
+    seg_horizontal_fov_deg_ =
+      declare_parameter<double>("seg_horizontal_fov_deg", 120.0);
+    // 聚类角度判据（度，越小分割越细）与小簇点数阈值
+    seg_theta_deg_ = declare_parameter<double>("seg_theta_deg", 10.0);
+    seg_min_points_ = declare_parameter<int>("seg_min_points", 30);
+    if (seg_vertical_scans_ < 2) seg_vertical_scans_ = 2;
+    if (seg_horizontal_scans_ < 2) seg_horizontal_scans_ = 2;
+    if (seg_min_points_ < 1) seg_min_points_ = 1;
+    if (ground_fit_leaf_size_ <= 0.0) ground_fit_leaf_size_ = 0.2;
+    if (ground_fit_max_range_ <= 0.0) ground_fit_max_range_ = 8.0;
+
     // ---- 降采样 ----
     enable_downsample_ = declare_parameter<bool>("enable_downsample", true);
     downsample_leaf_size_ = declare_parameter<double>("downsample_leaf_size", 0.05);
@@ -132,26 +360,45 @@ public:
     outlier_std_mul_ = declare_parameter<double>("outlier_std_mul", 1.0);
     if (outlier_mean_k_ < 1) outlier_mean_k_ = 1;
 
-    // ---- 高度平滑 ----
+    // ---- 高度平滑（双边滤波：水平 k 近邻 + 空间/高度差双高斯加权）----
     enable_smooth_ = declare_parameter<bool>("enable_smooth", true);
     smooth_k_neighbors_ = declare_parameter<int>("smooth_k_neighbors", 16);
     if (smooth_k_neighbors_ < 1) smooth_k_neighbors_ = 1;
+    smooth_spatial_sigma_ = declare_parameter<double>("smooth_spatial_sigma", 0.0);
+    smooth_height_sigma_ = declare_parameter<double>("smooth_height_sigma", 0.08);
 
+    // 点云为高频传感器数据：统一用 SensorDataQoS（best effort, depth 5）。
+    // 下游（lidar_leveling/range_image/elevation）均以 SensorDataQoS 订阅；
+    // 同时避免 RELIABLE 在大消息上的心跳/重传与写历史水位开销。
     sub_ = create_subscription<sensor_msgs::msg::PointCloud2>(
       input_topic_, rclcpp::SensorDataQoS(),
       std::bind(&PointCloudPreprocess::onCloud, this, std::placeholders::_1));
-    pub_ = create_publisher<sensor_msgs::msg::PointCloud2>(output_topic_, rclcpp::QoS(10));
-    pub_dust_filtered_ =
-      create_publisher<sensor_msgs::msg::PointCloud2>(dust_filtered_topic_, rclcpp::QoS(10));
-    pub_downsampled_ =
-      create_publisher<sensor_msgs::msg::PointCloud2>(downsampled_topic_, rclcpp::QoS(10));
+    pub_ = create_publisher<sensor_msgs::msg::PointCloud2>(
+      output_topic_, rclcpp::SensorDataQoS());
+    pub_dust_filtered_ = create_publisher<sensor_msgs::msg::PointCloud2>(
+      dust_filtered_topic_, rclcpp::SensorDataQoS());
+    pub_downsampled_ = create_publisher<sensor_msgs::msg::PointCloud2>(
+      downsampled_topic_, rclcpp::SensorDataQoS());
+    pub_intensity_filtered_out_ = create_publisher<sensor_msgs::msg::PointCloud2>(
+      intensity_filtered_out_topic_, rclcpp::SensorDataQoS());
+    // 地面聚类除尘的两个可视化话题用 reliable QoS：rviz2 默认 reliable 订阅，
+    // 用 best_effort 会在 rviz 里因 QoS 不兼容看不到点云。
+    pub_non_ground_ = create_publisher<sensor_msgs::msg::PointCloud2>(
+      non_ground_topic_, rclcpp::QoS(10));
+    pub_removed_ = create_publisher<sensor_msgs::msg::PointCloud2>(
+      removed_cluster_topic_, rclcpp::QoS(10));
+    // 拼接点云（地面 + 去灰尘非地面）也用 reliable，方便 rviz/下游订阅
+    pub_clean_cloud_ = create_publisher<sensor_msgs::msg::PointCloud2>(
+      clean_cloud_topic_, rclcpp::QoS(10));
 
     RCLCPP_INFO(this->get_logger(),
                 "Point cloud preprocessing started (lidar=%s): %s -> dust_filtered=%s -> "
                 "downsampled=%s -> smoothed=%s, "
                 "dust_filter=%s [%.1f°/%.1f°/%.2fm+%.2f, min_density=%d, history=%d], "
+                "intensity_filter=%s [thr=%.1f, r=%.2fm, min_cluster=%d, "
+                "protect_az>=%.0f°, protect_el<=%.0f°], "
                 "downsample=%s [leaf=%.2fm], outlier=%s [k=%d, std=%.1f], "
-                "smooth=%s [k=%d], frame=%s",
+                "smooth=%s [k=%d, sigma_s=%.2fm, sigma_z=%.2fm], frame=%s",
                 lidar_name.empty() ? "single" : lidar_name.c_str(),
                 input_topic_.c_str(), dust_filtered_topic_.c_str(),
                 downsampled_topic_.c_str(), output_topic_.c_str(),
@@ -159,111 +406,194 @@ public:
                 dust_horiz_angle_res_deg_, dust_vert_angle_res_deg_,
                 dust_range_res_, dust_range_growth_, dust_min_density_,
                 dust_filter_history_frames_,
+                enable_intensity_filter_ ? "on" : "off", intensity_threshold_,
+                intensity_connect_radius_, intensity_min_cluster_size_,
+                intensity_protect_azimuth_deg_, intensity_protect_elevation_deg_,
                 enable_downsample_ ? "on" : "off", downsample_leaf_size_,
                 enable_outlier_filter_ ? "on" : "off", outlier_mean_k_, outlier_std_mul_,
                 enable_smooth_ ? "on" : "off", smooth_k_neighbors_,
+                smooth_spatial_sigma_, smooth_height_sigma_,
                 frame_id_.empty() ? "<keep input>" : frame_id_.c_str());
+    if (enable_ground_cluster_filter_) {
+      RCLCPP_INFO(this->get_logger(),
+                  "ground-cluster dust filter enabled: non_ground=%s, removed=%s, "
+                  "clean_cloud=%s, "
+                  "fit[range<=%.1fm, leaf=%.2fm, thr=%.2fm, eps=%.0fdeg, thickness=%.2fm], "
+                  "range_img[%dx%d, v=%.0f..%.0fdeg, h_fov=%.0fdeg], "
+                  "seg[theta=%.1fdeg, min_points=%d]",
+                  non_ground_topic_.c_str(), removed_cluster_topic_.c_str(),
+                  clean_cloud_topic_.c_str(),
+                  ground_fit_max_range_, ground_fit_leaf_size_,
+                  ground_fit_distance_threshold_, ground_fit_normal_eps_deg_,
+                  ground_plane_thickness_, seg_vertical_scans_, seg_horizontal_scans_,
+                  seg_vertical_angle_bottom_deg_, seg_vertical_angle_top_deg_,
+                  seg_horizontal_fov_deg_, seg_theta_deg_, seg_min_points_);
+    }
   }
 
 private:
   void onCloud(const sensor_msgs::msg::PointCloud2::SharedPtr msg)
   {
-    // 1) 全量扬尘过滤（不做地面分割），逐字节保留原始字段
-    sensor_msgs::msg::PointCloud2 dust_filtered;
-    if (enable_dust_filter_) {
-      applyDustFilter(*msg, dust_filtered);
-    } else {
-      dust_filtered = *msg;
-      dust_history_.clear();  // 关闭除尘时清空历史，避免陈旧帧影响后续开启
+    // 中间/调试话题只有存在订阅者时才维护：0 订阅时不做拷贝、序列化与格式转换。
+    const bool debug_dust = pub_dust_filtered_->get_subscription_count() > 0;
+    const bool debug_downsampled = pub_downsampled_->get_subscription_count() > 0;
+    const bool output_needed = pub_->get_subscription_count() > 0;
+    const bool use_voxel = enable_downsample_ && downsample_leaf_size_ > 0.0;
+
+    // ---- 地面平面分割 + range image 聚类除尘（LEGO-LOAM 式，更彻底）----
+    // 开启后替代密度法除尘与强度过滤：RANSAC 拟合地面 → 区分非地面 → range image
+    // 投影 → 角度判据聚类 → 小簇删除。结果（地面 + 非地面大簇）作为后续管线输入。
+    intensity_applied_ = false;
+    const bool use_ground_cluster = enable_ground_cluster_filter_;
+    sensor_msgs::msg::PointCloud2 * src = msg.get();
+    if (use_ground_cluster) {
+      if (applyGroundClusterFilter(*msg)) {
+        // 拼接保留点云 = 地面点 + 去灰尘后的非地面点（保留原始字段，含 intensity）
+        fillCloudFromIndices(*msg, dust_keep_idx_, cluster_filtered_buf_);
+        if (!frame_id_.empty()) cluster_filtered_buf_.header.frame_id = frame_id_;
+        publishGroundClusterOutputs(*msg);
+        src = &cluster_filtered_buf_;
+      }
+      // 拟合失败（近距点数不足）：src 保持原始点云，整帧不删除
+    }
+    const bool do_intensity = enable_intensity_filter_ && !use_ground_cluster;
+    const bool do_dust = enable_dust_filter_ && !use_ground_cluster;
+
+    // 强度过滤在最前：先标出低强度点（含连通膨胀），密度过滤只在其结果上统计
+    if (do_intensity) {
+      applyIntensityFilter(*src);
+      // 调试：发布被强度+连通性过滤剔除的点云（仅当有订阅者）
+      if (pub_intensity_filtered_out_->get_subscription_count() > 0) {
+        collectIntensityFilteredOut(*src);
+        fillCloudFromIndices(*src, dust_keep_idx_, intensity_out_buf_);
+        if (!frame_id_.empty()) intensity_out_buf_.header.frame_id = frame_id_;
+        pub_intensity_filtered_out_->publish(intensity_out_buf_);
+      }
     }
 
-    // 发布除尘后点云
-    sensor_msgs::msg::PointCloud2 dust_filtered_out = dust_filtered;
-    dust_filtered_out.header.stamp = msg->header.stamp;
-    dust_filtered_out.header.frame_id =
-      frame_id_.empty() ? msg->header.frame_id : frame_id_;
-    pub_dust_filtered_->publish(dust_filtered_out);
-
-    // 2) 转 PCL、移除 NaN
-    pcl::PointCloud<pcl::PointXYZI>::Ptr cloud(new pcl::PointCloud<pcl::PointXYZI>());
-    pcl::fromROSMsg(dust_filtered, *cloud);
-    std::vector<int> nan_indices;
-    pcl::removeNaNFromPointCloud(*cloud, *cloud, nan_indices);
-
-    // 3) 体素降采样
-    pcl::PointCloud<pcl::PointXYZI>::Ptr downsampled(new pcl::PointCloud<pcl::PointXYZI>());
-    if (enable_downsample_ && downsample_leaf_size_ > 0.0) {
-      pcl::VoxelGrid<pcl::PointXYZI> vg;
-      vg.setInputCloud(cloud);
-      vg.setLeafSize(static_cast<float>(downsample_leaf_size_),
-                     static_cast<float>(downsample_leaf_size_),
-                     static_cast<float>(downsample_leaf_size_));
-      vg.filter(*downsampled);
+    if (use_voxel) {
+      // 快速路径：扬尘判定 + 体素质心累加，PCL 只接触降采样后的小点云
+      if (do_dust) {
+        countDustBins(*src);
+        applyDustThenVoxel(*src, debug_dust);
+        if (debug_dust) {
+          fillCloudFromIndices(*src, dust_keep_idx_, dust_buf_);
+          if (!frame_id_.empty()) dust_buf_.header.frame_id = frame_id_;
+          pub_dust_filtered_->publish(dust_buf_);
+        }
+        updateDustHistory();
+      } else {
+        dust_history_.clear();
+        voxelizeAll(*src);
+        if (debug_dust) {
+          if (!frame_id_.empty()) src->header.frame_id = frame_id_;
+          pub_dust_filtered_->publish(*src);  // 关闭除尘：直通发布输入
+        }
+      }
+      buildVoxelCloud(*src, compact_msg_);
+      if (debug_downsampled) {
+        pub_downsampled_->publish(compact_msg_);
+      }
+      cloud_ds_->clear();
+      pcl::fromROSMsg(compact_msg_, *cloud_ds_);
     } else {
-      downsampled = cloud;
+      // 回退路径：关闭降采样时保持整帧处理（除尘关闭则零拷贝直通）
+      const sensor_msgs::msg::PointCloud2 * dust_filtered = src;
+      if (do_dust) {
+        countDustBins(*src);
+        collectDustKept(*src);
+        fillCloudFromIndices(*src, dust_keep_idx_, dust_buf_);
+        if (!frame_id_.empty()) dust_buf_.header.frame_id = frame_id_;
+        dust_filtered = &dust_buf_;
+        updateDustHistory();
+      } else {
+        dust_history_.clear();
+        if (!frame_id_.empty()) src->header.frame_id = frame_id_;
+        // 强度过滤（无降采样、无除尘时单独生效）：低强度点判为扬尘剔除
+        if (do_intensity) {
+          collectIntensityKept(*src);
+          fillCloudFromIndices(*src, dust_keep_idx_, intensity_buf_);
+          if (!frame_id_.empty()) intensity_buf_.header.frame_id = frame_id_;
+          dust_filtered = &intensity_buf_;
+        }
+      }
+      if (debug_dust) {
+        pub_dust_filtered_->publish(*dust_filtered);
+      }
+      cloud_ds_->clear();
+      cloud_ds_->reserve(
+        static_cast<std::size_t>(dust_filtered->width) * dust_filtered->height);
+      pcl::fromROSMsg(*dust_filtered, *cloud_ds_);
+      // 驱动点云 is_dense=true（无 NaN/Inf）：跳过整遍 removeNaN 扫描
+      if (!dust_filtered->is_dense) {
+        pcl::removeNaNFromPointCloud(*cloud_ds_, *cloud_ds_, nan_indices_);
+      }
+      if (debug_downsampled) {
+        pcl::toROSMsg(*cloud_ds_, downsampled_msg_);
+        downsampled_msg_.header.stamp = src->header.stamp;
+        downsampled_msg_.header.frame_id =
+          frame_id_.empty() ? src->header.frame_id : frame_id_;
+        pub_downsampled_->publish(downsampled_msg_);
+      }
     }
-
-    // 发布降采样后点云（体素降采样，离群点过滤前）
-    sensor_msgs::msg::PointCloud2 downsampled_out;
-    pcl::toROSMsg(*downsampled, downsampled_out);
-    downsampled_out.header.stamp = msg->header.stamp;
-    downsampled_out.header.frame_id =
-      frame_id_.empty() ? msg->header.frame_id : frame_id_;
-    pub_downsampled_->publish(downsampled_out);
 
     // 4) 统计离群点过滤（剔除孤立噪点/扬尘残留）
-    pcl::PointCloud<pcl::PointXYZI>::Ptr denoised(new pcl::PointCloud<pcl::PointXYZI>());
+    pcl::PointCloud<pcl::PointXYZI>::Ptr denoised = cloud_ds_;
     if (enable_outlier_filter_ &&
-        downsampled->size() > static_cast<std::size_t>(outlier_mean_k_))
+        cloud_ds_->size() > static_cast<std::size_t>(outlier_mean_k_))
     {
+      cloud_denoised_->clear();
       pcl::StatisticalOutlierRemoval<pcl::PointXYZI> sor;
-      sor.setInputCloud(downsampled);
+      sor.setInputCloud(cloud_ds_);
       sor.setMeanK(outlier_mean_k_);
       sor.setStddevMulThresh(outlier_std_mul_);
-      sor.filter(*denoised);
-    } else {
-      denoised = downsampled;
+      sor.filter(*cloud_denoised_);
+      denoised = cloud_denoised_;
     }
 
     // 5) 高度平滑（水平邻域高度平均）
-    pcl::PointCloud<pcl::PointXYZI>::Ptr output(new pcl::PointCloud<pcl::PointXYZI>());
+    pcl::PointCloud<pcl::PointXYZI>::Ptr output = denoised;
     if (enable_smooth_) {
-      smoothHeightCloud(denoised, output);
-    } else {
-      output = denoised;
+      smoothHeightCloud(denoised, cloud_smooth_);
+      output = cloud_smooth_;
     }
 
-    sensor_msgs::msg::PointCloud2 out;
-    pcl::toROSMsg(*output, out);
-    out.header.stamp = msg->header.stamp;
-    out.header.frame_id = frame_id_.empty() ? msg->header.frame_id : frame_id_;
-    pub_->publish(out);
+    // 发布最终点云（仅当有订阅者；订阅者上线后下一帧即恢复发布）
+    if (output_needed) {
+      pcl::toROSMsg(*output, output_msg_);
+      output_msg_.header.stamp = src->header.stamp;
+      output_msg_.header.frame_id =
+        frame_id_.empty() ? src->header.frame_id : frame_id_;
+      pub_->publish(output_msg_);
+    }
   }
 
-  void applyDustFilter(
-    const sensor_msgs::msg::PointCloud2 & input, sensor_msgs::msg::PointCloud2 & output)
+  // 第一遍：计算每个点的球坐标 bin 并累计网格点数（扁平哈希，跨帧复用）
+  void countDustBins(const sensor_msgs::msg::PointCloud2 & input)
   {
     const double horiz_angle_res = dust_horiz_angle_res_deg_ * kDeg2Rad;
     const double vert_angle_res = dust_vert_angle_res_deg_ * kDeg2Rad;
+    const std::size_t num_points =
+      static_cast<std::size_t>(input.width) * input.height;
 
-    // 单帧球坐标网格密度法：把调平点云划分成 (水平角, 垂直角, 距离) 网格，
-    // 网格内点数 < dust_min_density_ 判为扬尘，整格剔除（全部点云参与除尘）。
+    dust_point_keys_.assign(num_points, kInvalidKey);
+    dust_bin_count_.ensureCapacity(num_points);
+    dust_bin_count_.resetFrame();
+
     sensor_msgs::PointCloud2ConstIterator<float> it_x(input, "x");
     sensor_msgs::PointCloud2ConstIterator<float> it_y(input, "y");
     sensor_msgs::PointCloud2ConstIterator<float> it_z(input, "z");
 
-    const std::size_t num_points =
-      static_cast<std::size_t>(input.width) * input.height;
-    std::vector<std::int64_t> point_keys(num_points, kInvalidKey);
-    std::unordered_map<std::int64_t, std::uint32_t> bin_count;
-    bin_count.reserve(num_points);
-
-    // 第一遍：计算每个点的球坐标 bin，并累计每个 bin 的点数
     std::size_t i = 0;
     for (; it_x != it_x.end(); ++it_x, ++it_y, ++it_z, ++i) {
+      // 强度过滤已在前置 applyIntensityFilter 完成：拒绝点不参与密度统计
+      if (intensity_applied_ &&
+          i < dust_point_pass_.size() && !dust_point_pass_[i]) {
+        continue;
+      }
       const float x = *it_x, y = *it_y, z = *it_z;
       if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z)) {
-        continue;  // 非有限点不参与统计，第二遍原样保留
+        continue;  // 非有限点不参与统计，保留原样
       }
 
       const double range = std::sqrt(x * x + y * y);
@@ -279,47 +609,657 @@ private:
       const std::int64_t ir =
         static_cast<std::int64_t>(std::floor(range / eff_range_res));
       const std::int64_t key = encodeBins(ia, ie, ir);
-      point_keys[i] = key;
-      ++bin_count[key];
+      dust_point_keys_[i] = key;
+      dust_bin_count_.add(key);
+    }
+  }
+
+  // 网格密度判定 + 强度判定：两者都通过才保留
+  bool dustKeep(std::int64_t key, std::size_t idx) const
+  {
+    // 强度过滤在前：被强度+连通性过滤剔除的点（其 key 保持 kInvalidKey）直接拒绝，
+    // 必须先于 kInvalidKey 判断，否则会被误当作非有限点保留
+    if (intensity_applied_ &&
+        idx < dust_point_pass_.size() && !dust_point_pass_[idx]) {
+      return false;  // 强度低于阈值：判为扬尘/弱反射噪声剔除
+    }
+    if (key == kInvalidKey) return true;  // 非有限点原样保留
+    std::uint64_t total = dust_bin_count_.find(key);
+    for (const auto & hist : dust_history_) {
+      total += hist.find(key);
+    }
+    return total >= static_cast<std::uint64_t>(dust_min_density_);
+  }
+
+  // 强度过滤（第一遍，独立于密度过滤，位于密度过滤之前）：
+  //   1) 强度 < intensity_threshold_ 的点标记为低强度种子点；
+  //   2) 对低强度点按 intensity_connect_radius_ 半径做连通聚类（Union-Find）；
+  //   3) 若低强度点所在连通分量大小 >= intensity_min_cluster_size_（成团灰尘），
+  //      则把该点半径邻域内的所有点一并标记剔除（膨胀，清掉灰尘团边缘强度略高的点）；
+  //      孤立低强度点仅剔除自身。
+  // 结果写入 dust_point_pass_（1=保留，0=剔除），后续密度/降采样按此 mask 处理。
+  void applyIntensityFilter(const sensor_msgs::msg::PointCloud2 & input)
+  {
+    const std::size_t num_points =
+      static_cast<std::size_t>(input.width) * input.height;
+
+    intensity_applied_ = true;  // 本帧已执行强度过滤，dust_point_pass_ 有效
+    dust_point_pass_.assign(num_points, 1);  // 默认全部保留
+    low_intensity_idx_.clear();
+    low_x_.clear();
+    low_y_.clear();
+    low_z_.clear();
+
+    const double cell = intensity_connect_radius_;
+    const double inv_cell = 1.0 / cell;
+    // 保护区域阈值（预计算）：两侧 |azimuth| >= protect_azimuth_deg、
+    // 近处地面 elevation <= protect_elevation_deg 的点不做强度过滤
+    const double protect_cos_az =
+      std::cos(intensity_protect_azimuth_deg_ * kDeg2Rad);
+    const double protect_cos_az2 = protect_cos_az * protect_cos_az;
+    const double protect_tan_el =
+      std::tan(intensity_protect_elevation_deg_ * kDeg2Rad);
+
+    point_grid_.clear();
+    if (point_grid_.bucket_count() < num_points) {
+      point_grid_.reserve(num_points * 2);
     }
 
-    // 第二遍：统计「当前帧 + 历史帧」累积密度，低于阈值的网格判为扬尘剔除。
-    // 灰尘是浮动的，两帧在同一个网格里不会稳定叠加；固定障碍物两帧都会落入同一网格，
-    // 因此累积密度能更彻底地剔除灰尘、保留真实障碍物。非有限点原样保留。
-    std::vector<std::size_t> keep_idx;
-    keep_idx.reserve(num_points);
-    for (std::size_t j = 0; j < num_points; ++j) {
-      const std::int64_t key = point_keys[j];
-      if (key == kInvalidKey) {
-        keep_idx.push_back(j);
-        continue;
+    sensor_msgs::PointCloud2ConstIterator<float> it_x(input, "x");
+    sensor_msgs::PointCloud2ConstIterator<float> it_y(input, "y");
+    sensor_msgs::PointCloud2ConstIterator<float> it_z(input, "z");
+    sensor_msgs::PointCloud2ConstIterator<float> it_i(input, "intensity");
+
+    std::size_t i = 0;
+    for (; it_x != it_x.end(); ++it_x, ++it_y, ++it_z, ++it_i, ++i) {
+      const float x = *it_x, y = *it_y, z = *it_z, v = *it_i;
+      if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z)) {
+        continue;  // 非有限点：保留原样，不入网格
       }
-      std::uint64_t total = 0;
-      const auto it = bin_count.find(key);
-      if (it != bin_count.end()) {
-        total += it->second;
+      // 保护区域：两侧（|azimuth| >= protect_azimuth_deg）与近处地面
+      //（elevation <= protect_elevation_deg）不参与强度过滤，防误删掠射弱回波
+      const double r2 =
+        static_cast<double>(x) * x + static_cast<double>(y) * y;
+      if (static_cast<double>(x) * x <= protect_cos_az2 * r2) {
+        continue;  // 水平视场边缘两侧
       }
-      for (const auto & hist : dust_history_) {
-        const auto hit = hist.find(key);
-        if (hit != hist.end()) {
-          total += hit->second;
+      if (static_cast<double>(z) <= protect_tan_el * std::sqrt(r2)) {
+        continue;  // 最朝下的近处地面
+      }
+      const std::int64_t key = encodeBins(
+        static_cast<std::int64_t>(std::floor(x * inv_cell)),
+        static_cast<std::int64_t>(std::floor(y * inv_cell)),
+        static_cast<std::int64_t>(std::floor(z * inv_cell)));
+      point_grid_[key].push_back(static_cast<std::uint32_t>(i));
+      if (std::isfinite(v) && v < static_cast<float>(intensity_threshold_)) {
+        dust_point_pass_[i] = 0;
+        low_intensity_idx_.push_back(static_cast<std::uint32_t>(i));
+        low_x_.push_back(x);
+        low_y_.push_back(y);
+        low_z_.push_back(z);
+      }
+    }
+
+    const std::size_t nlow = low_intensity_idx_.size();
+    if (nlow == 0) return;
+
+    // 低强度点自身网格（cell key -> 低强度点下标）
+    low_grid_.clear();
+    low_grid_.reserve(nlow * 2);
+    for (std::size_t k = 0; k < nlow; ++k) {
+      const std::int64_t key = encodeBins(
+        static_cast<std::int64_t>(std::floor(low_x_[k] * inv_cell)),
+        static_cast<std::int64_t>(std::floor(low_y_[k] * inv_cell)),
+        static_cast<std::int64_t>(std::floor(low_z_[k] * inv_cell)));
+      low_grid_[key].push_back(static_cast<std::uint32_t>(k));
+    }
+
+    // Union-Find 连通聚类（半径 = cell，搜索 27 邻域）
+    uf_parent_.resize(nlow);
+    for (std::size_t k = 0; k < nlow; ++k) {
+      uf_parent_[k] = static_cast<std::int32_t>(k);
+    }
+    for (std::size_t k = 0; k < nlow; ++k) {
+      const std::int64_t cx =
+        static_cast<std::int64_t>(std::floor(low_x_[k] * inv_cell));
+      const std::int64_t cy =
+        static_cast<std::int64_t>(std::floor(low_y_[k] * inv_cell));
+      const std::int64_t cz =
+        static_cast<std::int64_t>(std::floor(low_z_[k] * inv_cell));
+      for (std::int64_t dx = -1; dx <= 1; ++dx) {
+        for (std::int64_t dy = -1; dy <= 1; ++dy) {
+          for (std::int64_t dz = -1; dz <= 1; ++dz) {
+            const auto it = low_grid_.find(encodeBins(cx + dx, cy + dy, cz + dz));
+            if (it == low_grid_.end()) continue;
+            for (const std::uint32_t j : it->second) {
+              ufUnion(static_cast<std::int32_t>(k), static_cast<std::int32_t>(j));
+            }
+          }
         }
       }
-      if (total >= static_cast<std::uint64_t>(dust_min_density_)) {
-        keep_idx.push_back(j);
-      }
     }
 
-    // 保存当前帧 bin 计数作为下一帧的历史（最多保留 dust_filter_history_frames_ 帧）
+    // 统计每个连通分量大小
+    uf_cluster_size_.assign(nlow, 0);
+    for (std::size_t k = 0; k < nlow; ++k) {
+      ++uf_cluster_size_[static_cast<std::size_t>(ufFind(static_cast<std::int32_t>(k)))];
+    }
+
+    // 膨胀：成团低强度点把其半径邻域内所有点一并标记剔除
+    const std::uint32_t min_cluster =
+      static_cast<std::uint32_t>(intensity_min_cluster_size_);
+    for (std::size_t k = 0; k < nlow; ++k) {
+      if (uf_cluster_size_[static_cast<std::size_t>(
+            ufFind(static_cast<std::int32_t>(k)))] < min_cluster) {
+        continue;  // 孤立低强度点：仅删自身，不膨胀
+      }
+      const std::int64_t cx =
+        static_cast<std::int64_t>(std::floor(low_x_[k] * inv_cell));
+      const std::int64_t cy =
+        static_cast<std::int64_t>(std::floor(low_y_[k] * inv_cell));
+      const std::int64_t cz =
+        static_cast<std::int64_t>(std::floor(low_z_[k] * inv_cell));
+      for (std::int64_t dx = -1; dx <= 1; ++dx) {
+        for (std::int64_t dy = -1; dy <= 1; ++dy) {
+          for (std::int64_t dz = -1; dz <= 1; ++dz) {
+            const auto it = point_grid_.find(encodeBins(cx + dx, cy + dy, cz + dz));
+            if (it == point_grid_.end()) continue;
+            for (const std::uint32_t pi : it->second) {
+              dust_point_pass_[pi] = 0;
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // Union-Find（路径压缩）
+  std::int32_t ufFind(std::int32_t a)
+  {
+    while (uf_parent_[static_cast<std::size_t>(a)] != a) {
+      uf_parent_[static_cast<std::size_t>(a)] =
+        uf_parent_[static_cast<std::size_t>(uf_parent_[static_cast<std::size_t>(a)])];
+      a = uf_parent_[static_cast<std::size_t>(a)];
+    }
+    return a;
+  }
+
+  void ufUnion(std::int32_t a, std::int32_t b)
+  {
+    a = ufFind(a);
+    b = ufFind(b);
+    if (a != b) uf_parent_[static_cast<std::size_t>(b)] = a;
+  }
+
+  // 第二遍（无降采样）：只收集通过除尘的点索引
+  void collectDustKept(const sensor_msgs::msg::PointCloud2 & input)
+  {
+    const std::size_t num_points =
+      static_cast<std::size_t>(input.width) * input.height;
+    dust_keep_idx_.clear();
+    dust_keep_idx_.reserve(num_points);
+    for (std::size_t j = 0; j < num_points; ++j) {
+      if (dustKeep(dust_point_keys_[j], j)) {
+        dust_keep_idx_.push_back(j);
+      }
+    }
+  }
+
+  // 收集通过强度过滤（含连通膨胀）的点索引（无降采样、无除尘直通路径用）
+  void collectIntensityKept(const sensor_msgs::msg::PointCloud2 & input)
+  {
+    const std::size_t num_points =
+      static_cast<std::size_t>(input.width) * input.height;
+    dust_keep_idx_.clear();
+    dust_keep_idx_.reserve(num_points);
+    for (std::size_t j = 0; j < num_points; ++j) {
+      if (intensity_applied_ &&
+          j < dust_point_pass_.size() && !dust_point_pass_[j]) {
+        continue;
+      }
+      dust_keep_idx_.push_back(j);
+    }
+  }
+
+  // 收集被强度+连通性过滤剔除的点索引（调试话题用）
+  void collectIntensityFilteredOut(const sensor_msgs::msg::PointCloud2 & input)
+  {
+    const std::size_t num_points =
+      static_cast<std::size_t>(input.width) * input.height;
+    dust_keep_idx_.clear();
+    dust_keep_idx_.reserve(num_points / 8);
+    for (std::size_t j = 0; j < num_points; ++j) {
+      if (intensity_applied_ &&
+          j < dust_point_pass_.size() && !dust_point_pass_[j]) {
+        dust_keep_idx_.push_back(j);  // 复用 dust_keep_idx_ 收集被剔除点
+      }
+    }
+  }
+
+  // 第二遍（降采样开）：扬尘判定 + 体素质心/强度累加（单遍）
+  void applyDustThenVoxel(
+    const sensor_msgs::msg::PointCloud2 & input, bool collect_kept)
+  {
+    const std::size_t num_points =
+      static_cast<std::size_t>(input.width) * input.height;
+    voxel_table_.ensureCapacity(num_points);
+    voxel_table_.resetFrame();
+    dust_keep_idx_.clear();
+    if (collect_kept) dust_keep_idx_.reserve(num_points);
+
+    sensor_msgs::PointCloud2ConstIterator<float> it_x(input, "x");
+    sensor_msgs::PointCloud2ConstIterator<float> it_y(input, "y");
+    sensor_msgs::PointCloud2ConstIterator<float> it_z(input, "z");
+    sensor_msgs::PointCloud2ConstIterator<float> it_i(input, "intensity");
+
+    const double inv_leaf = 1.0 / downsample_leaf_size_;
+    std::size_t i = 0;
+    for (; it_x != it_x.end(); ++it_x, ++it_y, ++it_z, ++it_i, ++i) {
+      if (!dustKeep(dust_point_keys_[i], i)) {
+        continue;
+      }
+      if (collect_kept) {
+        dust_keep_idx_.push_back(i);
+      }
+      const float x = *it_x, y = *it_y, z = *it_z;
+      if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z)) {
+        continue;
+      }
+      const std::int64_t ix = static_cast<std::int64_t>(std::floor(x * inv_leaf));
+      const std::int64_t iy = static_cast<std::int64_t>(std::floor(y * inv_leaf));
+      const std::int64_t iz = static_cast<std::int64_t>(std::floor(z * inv_leaf));
+      voxel_table_.add(encodeBins(ix, iy, iz), x, y, z, *it_i);
+    }
+  }
+
+  // 关闭除尘时的一遍体素化
+  void voxelizeAll(const sensor_msgs::msg::PointCloud2 & input)
+  {
+    const std::size_t num_points =
+      static_cast<std::size_t>(input.width) * input.height;
+    voxel_table_.ensureCapacity(num_points);
+    voxel_table_.resetFrame();
+
+    sensor_msgs::PointCloud2ConstIterator<float> it_x(input, "x");
+    sensor_msgs::PointCloud2ConstIterator<float> it_y(input, "y");
+    sensor_msgs::PointCloud2ConstIterator<float> it_z(input, "z");
+    sensor_msgs::PointCloud2ConstIterator<float> it_i(input, "intensity");
+
+    const double inv_leaf = 1.0 / downsample_leaf_size_;
+    std::size_t i = 0;
+    for (; it_x != it_x.end(); ++it_x, ++it_y, ++it_z, ++it_i, ++i) {
+      // 强度过滤（含连通膨胀）结果已在前置 applyIntensityFilter 算好
+      if (intensity_applied_ &&
+          i < dust_point_pass_.size() && !dust_point_pass_[i]) {
+        continue;
+      }
+      const float x = *it_x, y = *it_y, z = *it_z;
+      if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z)) {
+        continue;
+      }
+      const std::int64_t ix = static_cast<std::int64_t>(std::floor(x * inv_leaf));
+      const std::int64_t iy = static_cast<std::int64_t>(std::floor(y * inv_leaf));
+      const std::int64_t iz = static_cast<std::int64_t>(std::floor(z * inv_leaf));
+      voxel_table_.add(encodeBins(ix, iy, iz), x, y, z, *it_i);
+    }
+  }
+
+  // 把体素累加结果写成紧凑点云（x/y/z/intensity，16 B/点）
+  void buildVoxelCloud(
+    const sensor_msgs::msg::PointCloud2 & input, sensor_msgs::msg::PointCloud2 & out)
+  {
+    out.header.stamp = input.header.stamp;
+    out.header.frame_id = frame_id_.empty() ? input.header.frame_id : frame_id_;
+    out.height = 1;
+    out.is_bigendian = false;
+    out.is_dense = true;
+    out.point_step = 4 * static_cast<std::uint32_t>(sizeof(float));
+    out.fields.resize(4);
+    static const char * const names[4] = {"x", "y", "z", "intensity"};
+    for (std::size_t k = 0; k < 4; ++k) {
+      out.fields[k].name = names[k];
+      out.fields[k].offset = static_cast<std::uint32_t>(k * sizeof(float));
+      out.fields[k].datatype = sensor_msgs::msg::PointField::FLOAT32;
+      out.fields[k].count = 1;
+    }
+    out.width = static_cast<std::uint32_t>(voxel_table_.size());
+    out.row_step = out.point_step * out.width;
+    out.data.resize(out.row_step);
+    std::uint8_t * dst = out.data.data();
+    for (std::size_t idx : voxel_table_.used()) {
+      const auto & c = voxel_table_.cell(idx);
+      const float inv = 1.0f / static_cast<float>(c.n);
+      const float values[4] = {c.sx * inv, c.sy * inv, c.sz * inv, c.si * inv};
+      std::memcpy(dst, values, sizeof(values));
+      dst += sizeof(values);
+    }
+  }
+
+  void updateDustHistory()
+  {
     if (dust_filter_history_frames_ > 0) {
-      dust_history_.push_back(std::move(bin_count));
+      dust_history_.push_back(dust_bin_count_);
       while (static_cast<int>(dust_history_.size()) > dust_filter_history_frames_) {
         dust_history_.pop_front();
       }
     }
+  }
 
-    output = buildCloudFromIndices(input, keep_idx);
-    output.header = input.header;
+  // =========================================================================
+  // 地面平面分割 + range image 聚类除尘（LEGO-LOAM 式，更彻底）
+  // =========================================================================
+
+  // 平面拟合：只取 ground_fit_max_range_ 以内的点，狠降采样后 RANSAC 拟合地面平面。
+  // 返回 false 表示近距点数不足、无法可靠拟合（调用方保留整帧不删除）。
+  bool fitGroundPlane(
+    const sensor_msgs::msg::PointCloud2 & input, Eigen::Vector4f & plane)
+  {
+    const double max_range = ground_fit_max_range_;
+    const double max_range2 = max_range * max_range;
+
+    ground_fit_cloud_->clear();
+    ground_fit_cloud_->points.reserve(
+      static_cast<std::size_t>(input.width) * input.height / 4);
+
+    sensor_msgs::PointCloud2ConstIterator<float> it_x(input, "x");
+    sensor_msgs::PointCloud2ConstIterator<float> it_y(input, "y");
+    sensor_msgs::PointCloud2ConstIterator<float> it_z(input, "z");
+    for (; it_x != it_x.end(); ++it_x, ++it_y, ++it_z) {
+      const float x = *it_x, y = *it_y, z = *it_z;
+      if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z)) {
+        continue;
+      }
+      const double r2 =
+        static_cast<double>(x) * x + static_cast<double>(y) * y;
+      if (r2 > max_range2) continue;  // 只取近距离点（地面主导，拟合更稳）
+      pcl::PointXYZI p;
+      p.x = x; p.y = y; p.z = z;
+      p.intensity = 0.0f;
+      ground_fit_cloud_->points.push_back(p);
+    }
+
+    if (ground_fit_cloud_->points.size() < 100) {
+      return false;
+    }
+    ground_fit_cloud_->width = ground_fit_cloud_->points.size();
+    ground_fit_cloud_->height = 1;
+    ground_fit_cloud_->is_dense = true;
+
+    // 狠降采样（仅为计算地面效率，后续区分/投影仍用全量点云）
+    pcl::PointCloud<pcl::PointXYZI>::Ptr fit = ground_fit_cloud_;
+    if (ground_fit_leaf_size_ > 0.0) {
+      pcl::VoxelGrid<pcl::PointXYZI> vg;
+      vg.setInputCloud(ground_fit_cloud_);
+      vg.setLeafSize(
+        static_cast<float>(ground_fit_leaf_size_),
+        static_cast<float>(ground_fit_leaf_size_),
+        static_cast<float>(ground_fit_leaf_size_));
+      vg.filter(*ground_fit_ds_);
+      fit = ground_fit_ds_;
+    }
+
+    if (fit->points.size() < 50) {
+      return false;
+    }
+
+    // RANSAC 平面拟合，约束法向量接近 z 轴（调平后地面近似水平）
+    pcl::SACSegmentation<pcl::PointXYZI> seg;
+    seg.setOptimizeCoefficients(true);
+    seg.setModelType(pcl::SACMODEL_PLANE);
+    seg.setMethodType(pcl::SAC_RANSAC);
+    seg.setDistanceThreshold(ground_fit_distance_threshold_);
+    seg.setMaxIterations(100);
+    seg.setAxis(Eigen::Vector3f(0.0f, 0.0f, 1.0f));
+    seg.setEpsAngle(static_cast<float>(ground_fit_normal_eps_deg_ * kDeg2Rad));
+    seg.setInputCloud(fit);
+    pcl::PointIndices::Ptr inliers(new pcl::PointIndices);
+    pcl::ModelCoefficients::Ptr coeffs(new pcl::ModelCoefficients);
+    seg.segment(*inliers, *coeffs);
+
+    if (coeffs->values.size() < 4) {
+      return false;
+    }
+    plane = Eigen::Vector4f(
+      static_cast<float>(coeffs->values[0]),
+      static_cast<float>(coeffs->values[1]),
+      static_cast<float>(coeffs->values[2]),
+      static_cast<float>(coeffs->values[3]));
+    return true;
+  }
+
+  // 主流程：区分地面/非地面 → 非地面投影 range image → 角度判据聚类 → 小簇删除。
+  // 结果写入 dust_keep_idx_（保留点全局索引）与 removed_cloud_（红色小簇点云）。
+  // 返回 false 表示拟合失败（保留整帧）。
+  bool applyGroundClusterFilter(const sensor_msgs::msg::PointCloud2 & input)
+  {
+    Eigen::Vector4f plane;
+    if (!fitGroundPlane(input, plane)) {
+      return false;
+    }
+
+    const int v = seg_vertical_scans_;
+    const int h = seg_horizontal_scans_;
+    const std::size_t img_size = static_cast<std::size_t>(v) * h;
+    const std::size_t num_points =
+      static_cast<std::size_t>(input.width) * input.height;
+
+    const float a = plane[0], b = plane[1], c = plane[2], d = plane[3];
+    const float inv_norm = 1.0f / std::sqrt(a * a + b * b + c * c);
+    const float thickness = static_cast<float>(ground_plane_thickness_);
+    // 非地面区分/投影/聚类同样只取该水平距离以内的点（与平面拟合共用同一距离上限）；
+    // 距离以外的点不参与地面判定与聚类，原样保留。
+    const float max_range2 = static_cast<float>(
+      ground_fit_max_range_ * ground_fit_max_range_);
+
+    const float ang_bottom =
+      static_cast<float>(seg_vertical_angle_bottom_deg_ * kDeg2Rad);
+    const float ang_top =
+      static_cast<float>(seg_vertical_angle_top_deg_ * kDeg2Rad);
+    const float ang_res_y = (ang_top - ang_bottom) / static_cast<float>(v - 1);
+    const float fov = static_cast<float>(seg_horizontal_fov_deg_ * kDeg2Rad);
+    const float ang_res_x = fov / static_cast<float>(h);
+    const float half_fov = 0.5f * fov;
+
+    range_mat_.assign(img_size, std::numeric_limits<float>::max());
+    rep_idx_.assign(img_size, -1);
+    ground_or_not_.assign(num_points, 0);
+    ng_idx_.clear();
+    ng_x_.clear();
+    ng_y_.clear();
+    ng_z_.clear();
+    ng_pixel_.clear();
+    ng_idx_.reserve(num_points / 4);
+
+    sensor_msgs::PointCloud2ConstIterator<float> it_x(input, "x");
+    sensor_msgs::PointCloud2ConstIterator<float> it_y(input, "y");
+    sensor_msgs::PointCloud2ConstIterator<float> it_z(input, "z");
+
+    std::size_t i = 0;
+    for (; it_x != it_x.end(); ++it_x, ++it_y, ++it_z, ++i) {
+      const float x = *it_x, y = *it_y, z = *it_z;
+      if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z)) {
+        continue;  // 非有限点：保留（不参与地面判定/聚类）
+      }
+      // 只处理 8m（ground_fit_max_range_）以内的点，远处点原样保留
+      const float r2 = x * x + y * y;
+      if (r2 > max_range2) {
+        continue;
+      }
+      // 到地面平面的有符号距离，|dist| <= 厚度判为地面
+      const float dist = (a * x + b * y + c * z + d) * inv_norm;
+      if (std::fabs(dist) <= thickness) {
+        continue;  // 地面点：保留，不参与聚类
+      }
+
+      // 非地面点：记录 + 投影到 range image（每像素保留最近点）
+      ground_or_not_[i] = 1;
+      ng_idx_.push_back(i);
+      ng_x_.push_back(x);
+      ng_y_.push_back(y);
+      ng_z_.push_back(z);
+
+      const float range = std::sqrt(x * x + y * y + z * z);
+      std::int32_t pix = -1;
+      if (range >= 0.1f) {
+        const float ratio = std::max(-1.0f, std::min(1.0f, z / range));
+        const float va = std::asin(ratio);
+        const int row = static_cast<int>(
+          std::lround((va - ang_bottom) / ang_res_y));
+        if (row >= 0 && row < v) {
+          const float ha = std::atan2(y, x);
+          const int col = static_cast<int>(
+            std::lround((ha + half_fov) / ang_res_x));
+          if (col >= 0 && col < h) {
+            pix = row * h + col;
+            if (range < range_mat_[pix]) {
+              range_mat_[pix] = range;
+              rep_idx_[pix] = static_cast<std::int32_t>(i);
+            }
+          }
+        }
+      }
+      ng_pixel_.push_back(pix);
+    }
+
+    // 聚类：BFS 4 邻域 + 距离夹角判据（label_mat_ 0=无点/未处理，>0=保留，<0=删除）
+    labelRangeImage();
+
+    // 收集：保留 = 地面/无效点 + 非地面大簇点（含越界/被遮挡点）；删除 = 小簇像素最近点
+    dust_keep_idx_.clear();
+    dust_keep_idx_.reserve(num_points);
+    for (std::size_t k = 0; k < num_points; ++k) {
+      if (!ground_or_not_[k]) {
+        dust_keep_idx_.push_back(k);  // 地面点/非有限点保留
+      }
+    }
+
+    removed_cloud_->clear();
+    removed_cloud_->points.reserve(ng_idx_.size() / 8);
+    for (std::size_t k = 0; k < ng_idx_.size(); ++k) {
+      const std::int32_t pix = ng_pixel_[k];
+      bool removed = false;
+      if (pix >= 0 && rep_idx_[pix] == static_cast<std::int32_t>(ng_idx_[k])) {
+        // 该点是其投影像素的最近点：由聚类结果决定去留
+        if (label_mat_[pix] < 0) {
+          removed = true;  // 小簇删除
+        }
+      }
+      if (removed) {
+        pcl::PointXYZRGB p;
+        p.x = ng_x_[k];
+        p.y = ng_y_[k];
+        p.z = ng_z_[k];
+        p.r = 255;
+        p.g = 0;
+        p.b = 0;
+        removed_cloud_->points.push_back(p);
+      } else {
+        dust_keep_idx_.push_back(ng_idx_[k]);  // 大簇/越界/被遮挡点保留
+      }
+    }
+    removed_cloud_->width = removed_cloud_->points.size();
+    removed_cloud_->height = 1;
+    removed_cloud_->is_dense = true;
+
+    return true;
+  }
+
+  // range image 角度判据聚类：4 邻域 BFS，相邻像素切向角 tan 判据（LEGO-LOAM 同款）。
+  // 小簇（点数 < seg_min_points_）标记为 -1（删除），其余 >0（保留）。
+  void labelRangeImage()
+  {
+    const int v = seg_vertical_scans_;
+    const int h = seg_horizontal_scans_;
+    const std::size_t img_size = static_cast<std::size_t>(v) * h;
+    label_mat_.assign(img_size, 0);
+
+    const float tan_theta =
+      std::tan(static_cast<float>(seg_theta_deg_ * kDeg2Rad));
+    const float ang_res_y = static_cast<float>(
+      (seg_vertical_angle_top_deg_ - seg_vertical_angle_bottom_deg_) *
+      kDeg2Rad) / static_cast<float>(v - 1);
+    const float ang_res_x =
+      static_cast<float>(seg_horizontal_fov_deg_ * kDeg2Rad) /
+      static_cast<float>(h);
+    const int min_points = seg_min_points_;
+
+    const int dr[4] = {-1, 1, 0, 0};  // 上/下/左/右
+    const int dc[4] = {0, 0, -1, 1};
+    const float alpha_step[4] = {ang_res_y, ang_res_y, ang_res_x, ang_res_x};
+
+    seg_queue_.clear();
+    seg_queue_.reserve(img_size);
+
+    for (int row = 0; row < v; ++row) {
+      for (int col = 0; col < h; ++col) {
+        const std::int32_t start = row * h + col;
+        if (label_mat_[start] != 0) continue;
+        if (rep_idx_[start] < 0) continue;  // 无有效点
+
+        // BFS
+        seg_queue_.clear();
+        seg_queue_.push_back(start);
+        label_mat_[start] = 1;  // 当前簇临时标记
+        for (std::size_t qh = 0; qh < seg_queue_.size(); ++qh) {
+          const std::int32_t cur = seg_queue_[qh];
+          const int r0 = cur / h;
+          const int c0 = cur % h;
+          const float d_cur = range_mat_[cur];
+          for (int k = 0; k < 4; ++k) {
+            const int r1 = r0 + dr[k];
+            const int c1 = c0 + dc[k];
+            if (r1 < 0 || r1 >= v || c1 < 0 || c1 >= h) {
+              continue;  // 视场边缘不环绕
+            }
+            const std::int32_t nidx = r1 * h + c1;
+            if (label_mat_[nidx] != 0) continue;
+            if (rep_idx_[nidx] < 0) continue;
+
+            const float d1 = std::max(d_cur, range_mat_[nidx]);
+            const float d2 = std::min(d_cur, range_mat_[nidx]);
+            const float alpha = alpha_step[k];
+            const float denom = d1 - d2 * std::cos(alpha);
+            if (denom <= 0.0f) continue;
+            const float tang = d2 * std::sin(alpha) / denom;
+            if (tang > tan_theta) {
+              label_mat_[nidx] = 1;
+              seg_queue_.push_back(nidx);
+            }
+          }
+        }
+
+        if (static_cast<int>(seg_queue_.size()) < min_points) {
+          // 小簇：整簇标记为删除
+          for (const std::int32_t q : seg_queue_) {
+            label_mat_[q] = -1;
+          }
+        }
+        // 否则保持 >0（保留簇）
+      }
+    }
+  }
+
+  // 发布非地面点云（保留原始字段）与被删除小簇点云（红色，rviz 对比用），
+  // 以及拼接后的点云（地面 + 去灰尘非地面，调用前 cluster_filtered_buf_ 已填好）
+  void publishGroundClusterOutputs(const sensor_msgs::msg::PointCloud2 & input)
+  {
+    if (pub_non_ground_->get_subscription_count() > 0 && !ng_idx_.empty()) {
+      fillCloudFromIndices(input, ng_idx_, non_ground_buf_);
+      if (!frame_id_.empty()) non_ground_buf_.header.frame_id = frame_id_;
+      pub_non_ground_->publish(non_ground_buf_);
+    }
+    if (pub_removed_->get_subscription_count() > 0 &&
+        !removed_cloud_->points.empty()) {
+      pcl::toROSMsg(*removed_cloud_, removed_msg_);
+      removed_msg_.header.stamp = input.header.stamp;
+      removed_msg_.header.frame_id =
+        frame_id_.empty() ? input.header.frame_id : frame_id_;
+      pub_removed_->publish(removed_msg_);
+    }
+    if (pub_clean_cloud_->get_subscription_count() > 0 &&
+        !cluster_filtered_buf_.data.empty()) {
+      pub_clean_cloud_->publish(cluster_filtered_buf_);
+    }
   }
 
   void smoothHeightCloud(
@@ -329,36 +1269,60 @@ private:
     output->clear();
     if (input->empty()) return;
 
-    // 水平方向 k 近邻高度平均：把 z 置 0 构建 2D kdtree，找 k 个水平最近邻取 z 平均
-    // （只平滑高度，intensity 保持降采样后的值）
-    pcl::PointCloud<pcl::PointXYZI>::Ptr cloud_xy(new pcl::PointCloud<pcl::PointXYZI>());
-    cloud_xy->resize(input->size());
+    // 双边滤波高度平滑：把 z 置 0 构建 2D kdtree 找 k 个水平最近邻，
+    // 对高度 z 做「空间距离 × 高度差」双高斯加权平均（保边：地面被平滑，
+    // 石头等凸起因高度差大而几乎不参与平均，高度与边缘得以保留）。
+    //   w_j = exp(-d_xy² / (2 σ_s²)) * exp(-(z_j - z_i)² / (2 σ_r²))
+    // σ_s / σ_r <= 0 时对应核退化为 1（σ_r=0 → 普通 kNN 均值，保持旧行为）。
+    smooth_xy_->clear();
+    smooth_xy_->resize(input->size());
     for (std::size_t i = 0; i < input->size(); ++i) {
-      (*cloud_xy)[i] = (*input)[i];
-      (*cloud_xy)[i].z = 0.0f;
+      (*smooth_xy_)[i] = (*input)[i];
+      (*smooth_xy_)[i].z = 0.0f;
     }
 
-    pcl::KdTreeFLANN<pcl::PointXYZI> kdtree;
-    kdtree.setInputCloud(cloud_xy);
+    smooth_kdtree_.setInputCloud(smooth_xy_);
 
     const int k = std::max(1, smooth_k_neighbors_);
+    // 预计算指数系数：inv2 = -1 / (2 σ²)；σ <= 0 时置 0 表示该核不参与（权重恒为 1）
+    const double inv2_sigma_s2 =
+      smooth_spatial_sigma_ > 0.0
+        ? -0.5 / (smooth_spatial_sigma_ * smooth_spatial_sigma_)
+        : 0.0;
+    const double inv2_sigma_z2 =
+      smooth_height_sigma_ > 0.0
+        ? -0.5 / (smooth_height_sigma_ * smooth_height_sigma_)
+        : 0.0;
+
     output->resize(input->size());
-    std::vector<int> neighbors(k);
-    std::vector<float> dist2(k);
+    smooth_neighbors_.assign(k, -1);
+    smooth_dists_.assign(k, 0.0f);
 
     for (std::size_t i = 0; i < input->size(); ++i) {
       const auto & p = (*input)[i];
-      float z_sum = p.z;
-      int count = 1;
-      const int found = kdtree.nearestKSearch((*cloud_xy)[i], k, neighbors, dist2);
+      double z_num = static_cast<double>(p.z);  // 自身权重 1
+      double w_sum = 1.0;
+      const int found = smooth_kdtree_.nearestKSearch(
+        (*smooth_xy_)[i], k, smooth_neighbors_, smooth_dists_);
       for (int j = 0; j < found; ++j) {
-        if (neighbors[j] != static_cast<int>(i)) {
-          z_sum += (*input)[neighbors[j]].z;
-          ++count;
+        const int ni = smooth_neighbors_[j];
+        if (ni == static_cast<int>(i)) continue;
+        const double dz =
+          static_cast<double>((*input)[ni].z) - static_cast<double>(p.z);
+        double w = 1.0;
+        if (inv2_sigma_z2 != 0.0) {
+          w *= std::exp(inv2_sigma_z2 * dz * dz);
         }
+        if (inv2_sigma_s2 != 0.0) {
+          // nearestKSearch 返回平方距离（水平方向，因输入 z 已置 0）
+          const double d2 = static_cast<double>(smooth_dists_[j]);
+          w *= std::exp(inv2_sigma_s2 * d2);
+        }
+        z_num += w * static_cast<double>((*input)[ni].z);
+        w_sum += w;
       }
       (*output)[i] = p;  // 保留 intensity 等字段
-      (*output)[i].z = z_sum / static_cast<float>(count);
+      (*output)[i].z = static_cast<float>(z_num / w_sum);
     }
     output->width = output->size();
     output->height = 1;
@@ -369,16 +1333,44 @@ private:
   rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr pub_;
   rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr pub_dust_filtered_;
   rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr pub_downsampled_;
+  rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr pub_intensity_filtered_out_;
+  rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr pub_non_ground_;
+  rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr pub_removed_;
+  rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr pub_clean_cloud_;
 
   std::string input_topic_, output_topic_, frame_id_;
   std::string dust_filtered_topic_, downsampled_topic_;
+  std::string intensity_filtered_out_topic_;
+  std::string non_ground_topic_, removed_cluster_topic_, clean_cloud_topic_;
 
   bool enable_dust_filter_;
   double dust_horiz_angle_res_deg_, dust_vert_angle_res_deg_;
   double dust_range_res_, dust_range_growth_;
   int dust_min_density_;
   int dust_filter_history_frames_;
-  std::deque<std::unordered_map<std::int64_t, std::uint32_t>> dust_history_;
+
+  bool enable_intensity_filter_;
+  double intensity_threshold_;
+  double intensity_connect_radius_;
+  int intensity_min_cluster_size_;
+  double intensity_protect_azimuth_deg_;
+  double intensity_protect_elevation_deg_;
+
+  // ---- 地面平面分割 + range image 聚类除尘参数 ----
+  bool enable_ground_cluster_filter_;
+  double ground_fit_max_range_;
+  double ground_fit_leaf_size_;
+  double ground_fit_distance_threshold_;
+  double ground_fit_normal_eps_deg_;
+  double ground_plane_thickness_;
+  int seg_vertical_scans_;
+  int seg_horizontal_scans_;
+  double seg_vertical_angle_bottom_deg_;
+  double seg_vertical_angle_top_deg_;
+  double seg_horizontal_fov_deg_;
+  double seg_theta_deg_;
+  int seg_min_points_;
+  bool intensity_applied_{false};  // 本帧是否已执行强度过滤（dust_point_pass_ 有效）
 
   bool enable_downsample_;
   double downsample_leaf_size_;
@@ -389,6 +1381,66 @@ private:
 
   bool enable_smooth_;
   int smooth_k_neighbors_;
+  double smooth_spatial_sigma_;
+  double smooth_height_sigma_;
+
+  // ---- 跨帧复用的工作缓冲（避免每帧数 MB 分配 -> 缺页/清零的系统态开销）----
+  // 注意：本工程 PCL 的 PointCloud::Ptr = boost::shared_ptr，不能用 std::make_shared
+  pcl::PointCloud<pcl::PointXYZI>::Ptr cloud_ds_{
+    new pcl::PointCloud<pcl::PointXYZI>};
+  pcl::PointCloud<pcl::PointXYZI>::Ptr cloud_denoised_{
+    new pcl::PointCloud<pcl::PointXYZI>};
+  pcl::PointCloud<pcl::PointXYZI>::Ptr cloud_smooth_{
+    new pcl::PointCloud<pcl::PointXYZI>};
+  pcl::PointCloud<pcl::PointXYZI>::Ptr smooth_xy_{
+    new pcl::PointCloud<pcl::PointXYZI>};
+  pcl::KdTreeFLANN<pcl::PointXYZI> smooth_kdtree_;
+  std::vector<int> smooth_neighbors_;
+  std::vector<float> smooth_dists_;
+  std::vector<int> nan_indices_;
+
+  sensor_msgs::msg::PointCloud2 dust_buf_;
+  sensor_msgs::msg::PointCloud2 intensity_buf_;
+  sensor_msgs::msg::PointCloud2 intensity_out_buf_;
+  sensor_msgs::msg::PointCloud2 downsampled_msg_;
+  sensor_msgs::msg::PointCloud2 output_msg_;
+  sensor_msgs::msg::PointCloud2 compact_msg_;
+
+  FlatCounter dust_bin_count_;
+  VoxelAccumulator voxel_table_;
+  std::vector<std::int64_t> dust_point_keys_;
+  std::vector<std::uint8_t> dust_point_pass_;
+  std::vector<std::size_t> dust_keep_idx_;
+  std::deque<FlatCounter> dust_history_;
+
+  // ---- 强度连通膨胀过滤的工作缓冲（跨帧复用，避免每帧分配）----
+  std::unordered_map<std::int64_t, std::vector<std::uint32_t>> point_grid_;
+  std::unordered_map<std::int64_t, std::vector<std::uint32_t>> low_grid_;
+  std::vector<std::uint32_t> low_intensity_idx_;
+  std::vector<float> low_x_, low_y_, low_z_;
+  std::vector<std::int32_t> uf_parent_;
+  std::vector<std::uint32_t> uf_cluster_size_;
+
+  // ---- 地面平面分割 + range image 聚类除尘的工作缓冲（跨帧复用）----
+  pcl::PointCloud<pcl::PointXYZI>::Ptr ground_fit_cloud_{
+    new pcl::PointCloud<pcl::PointXYZI>};
+  pcl::PointCloud<pcl::PointXYZI>::Ptr ground_fit_ds_{
+    new pcl::PointCloud<pcl::PointXYZI>};
+  pcl::PointCloud<pcl::PointXYZRGB>::Ptr removed_cloud_{
+    new pcl::PointCloud<pcl::PointXYZRGB>};
+  // range image：range_mat_ 像素值=最近点 range；rep_idx_ 像素对应全局点索引(-1 空)
+  std::vector<float> range_mat_;
+  std::vector<std::int32_t> rep_idx_;
+  std::vector<std::int32_t> label_mat_;  // 0=无点/未处理，>0=保留簇，<0=删除簇
+  std::vector<std::int32_t> seg_queue_;  // BFS 队列（像素索引）
+  // 逐点标记：ground_or_not_ 1=非地面；ng_* 非地面点列表（索引/坐标/投影像素）
+  std::vector<std::uint8_t> ground_or_not_;
+  std::vector<std::size_t> ng_idx_;
+  std::vector<float> ng_x_, ng_y_, ng_z_;
+  std::vector<std::int32_t> ng_pixel_;
+  sensor_msgs::msg::PointCloud2 cluster_filtered_buf_;
+  sensor_msgs::msg::PointCloud2 non_ground_buf_;
+  sensor_msgs::msg::PointCloud2 removed_msg_;
 };
 
 int main(int argc, char ** argv)

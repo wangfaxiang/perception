@@ -39,7 +39,7 @@ front:
       y_offset: 0.0               # Y轴平移(m)
       z_offset: 0.0               # Z轴平移(m)
       roll: 0.0                   # X轴旋转(rad)
-      pitch: 0.0                  # Y轴旋转(rad)
+      pitch: 0.436332313                  # Y轴旋转(rad)
       yaw: -1.5707963267948966    # Z轴旋转(rad) = -90°(-π/2): 镭神前方在+y, 速腾前方在+x, 绕Z转-90°对齐
 
       is_MatrixTransformation: false  # 预处理开关 true 使用以下两个(4*4)矩阵进行转换(若只转换一次，可将其中一个删除)
