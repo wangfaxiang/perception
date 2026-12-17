@@ -59,17 +59,18 @@ ros2 launch elevation_obstacle_detection elevation_obstacle_detection.launch.py
 - 输入：`/front|rear/leveled_filtered_smoothed`
 - 输出：`/front|rear/elevation_obstacle/{cloud, boxs, marker, ground_grid}`，以及单雷达原始告警 `~/obstacle_warning_raw`
 
-## 6. 启动融合报警节点
+## 6. 启动检测信息发布节点
 
 ```bash
 ros2 launch perception_common warning_fusion.launch.py
 ```
 
-- 输入：边坡 `edge_warning_raw`（range_image_segmentation）+ 障碍物 `obstacle_warning_raw`（elevation_obstacle_detection）
-- 输出（契约三话题，唯一发布者）：
-  - `/perception/edge_warning`
-  - `/perception/obstacle_warning`
-  - `/perception/stop_command`
+- 输入：障碍物 `boxs`（elevation_obstacle_detection）+ 边坡 `cliff_edge_points_raw`（range_image_segmentation）
+- 输出（消抖后，前/后雷达分路，唯一发布者；不再发布停车信号）：
+  - `/perception/object_recognition/detection/front/objects`（`autoware_perception_msgs/DetectedObjects`）
+  - `/perception/object_recognition/detection/rear/objects`（`autoware_perception_msgs/DetectedObjects`）
+  - `/perception/cliff_edge/front/points`（`autodth_perception_msgs/CliffEdgePoints`）
+  - `/perception/cliff_edge/rear/points`（`autodth_perception_msgs/CliffEdgePoints`）
 
 ## 7. 一键启动以上所有节点
 
@@ -133,3 +134,17 @@ ros2 launch perception_common perception_bringup_v2.launch.py \
 | `rslidar_config_path` | 空 | 速腾驱动配置；留空用 `rslidar_sdk` 包内 `config/config.yaml` |
 
 > 请在工作区根目录执行：`rosbag2_*` 与 `front.rviz`/`rear.rviz` 都在根目录，相对路径按当前目录解析（也可用 `workspace_dir:=` 显式指定）。
+
+====================================================================================================
+cd /home/promote/wfx/work/lin_gong/perception
+source /opt/ros/galactic/setup.bash
+source install/setup.bash
+
+# 终端 1：启动可视化桥接脚本
+python3 tools/perception_viz_bridge.py
+
+# 终端 2：前雷达 rviz
+rviz2 -d perception_viz_front.rviz
+
+# 终端 3：后雷达 rviz
+rviz2 -d perception_viz_rear.rviz

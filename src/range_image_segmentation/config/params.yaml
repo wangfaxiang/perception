@@ -5,8 +5,9 @@
 # 同时订阅 cluster 的全量框，剔除落在框水平横截面（xy 投影）内的边缘点，
 # 避免地面障碍物/推进梁形成的假边缘。
 #
-# 与 pothole_detection 一致：本节点同时发布单雷达原始边坡告警
-# ~/edge_warning_raw，由 perception_common 的 warning_fusion 合并为契约话题；
+# 本节点同时发布单雷达原始边坡告警 ~/edge_warning_raw 与原始边坡边沿点
+# ~/cliff_edge_points_raw（CliffEdgePoints），由 perception_common 的 warning_fusion
+# 消抖后发布 /perception/cliff_edge/{front,rear}/points 等对外话题；
 # 分档阈值 edge_danger_dist / edge_caution_dist 在 perception_common/config/params.yaml
 # 的 /** 共享段（唯一真源，launch 同时加载两个文件）。
 
@@ -23,6 +24,7 @@ range_image_segmentation_front:
     # ---- 边坡告警（本实例的原始告警，由 perception_common 的 warning_fusion 合并发布契约话题）----
     # 分档阈值 edge_danger_dist / edge_caution_dist 见 perception_common/config/params.yaml 的 /** 共享段（唯一真源）
     edge_warning_raw_topic: "/range_image_segmentation_front/edge_warning_raw"
+    cliff_edge_points_raw_topic: "/range_image_segmentation_front/cliff_edge_points_raw"
     edge_heartbeat_hz: 10.0    # 心跳频率（契约 §4.3 必须 ≥5Hz，建议 10Hz）
     edge_timeout_s: 0.5        # 点云断流超过该时长 → 输出安全默认值（§3.3）
 
@@ -74,6 +76,7 @@ range_image_segmentation_rear:
     # ---- 边坡告警（本实例的原始告警，由 perception_common 的 warning_fusion 合并发布契约话题）----
     # 分档阈值 edge_danger_dist / edge_caution_dist 见 perception_common/config/params.yaml 的 /** 共享段（唯一真源）
     edge_warning_raw_topic: "/range_image_segmentation_rear/edge_warning_raw"
+    cliff_edge_points_raw_topic: "/range_image_segmentation_rear/cliff_edge_points_raw"
     edge_heartbeat_hz: 10.0    # 心跳频率（契约 §4.3 必须 ≥5Hz，建议 10Hz）
     edge_timeout_s: 0.5        # 点云断流超过该时长 → 输出安全默认值（§3.3）
 

@@ -37,6 +37,8 @@ elevation_obstacle_detection_front:
     min_cluster_size: 5      # 每簇最少点数
     max_cluster_size: 100000 # 每簇最多点数
     publish_ground_grid: true  # 是否发布局部参考地面栅格点云（调试用）
+    iou_match_threshold: 0.3   # 连续两帧包围盒 BEV IoU ≥ 该值 → 视为同一障碍物（marker 标黄）
+    center_match_max_dist: 0.5 # 匹配时允许的两帧包围盒中心点最大三维位移（m，0=关闭）
 
     # ---- 障碍物告警（与 cluster 一致：本实例只发「单雷达原始告警」，由 warning_fusion 融合）----
     obstacle_warning_raw_topic: "/elevation_obstacle_detection_front/obstacle_warning_raw"
@@ -75,6 +77,8 @@ elevation_obstacle_detection_rear:
     min_cluster_size: 5
     max_cluster_size: 100000
     publish_ground_grid: true
+    iou_match_threshold: 0.3
+    center_match_max_dist: 0.5
 
     # ---- 障碍物告警（同 front 段语义）----
     obstacle_warning_raw_topic: "/elevation_obstacle_detection_rear/obstacle_warning_raw"

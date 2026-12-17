@@ -25,6 +25,7 @@
 #include <visualization_msgs/msg/marker_array.hpp>
 #include <geometry_msgs/msg/point.hpp>
 #include <dth_messages/msg/edge_warning.hpp>
+#include <autodth_perception_msgs/msg/cliff_edge_points.hpp>
 #include <box_msg/msg/boxs.hpp>
 #include <box_msg/msg/box.hpp>
 
@@ -101,10 +102,13 @@ public:
     box_filter_enable_ = declare_parameter<bool>("box_filter_enable", true);
     box_filter_margin_ = declare_parameter<double>("box_filter_margin", 0.0);
 
-    // 边坡告警: 本实例只发布「单雷达原始告警」到节点私有话题，由 perception_common 包的
-    // warning_fusion 合并后发布契约话题 /perception/edge_warning 与 /perception/stop_command。
+    // 边坡告警/边沿点: 本实例只发布「单雷达原始结果」到节点私有话题，
+    // 由 perception_common 包的 warning_fusion 消抖后发布 /perception/cliff_edge/{front,rear}/points。
     edge_topic_ =
       declare_parameter<std::string>("edge_warning_raw_topic", "~/edge_warning_raw");
+    // 原始边坡边沿点（CliffEdgePoints）：供 perception_common 的融合/消抖节点汇总发布
+    cliff_points_raw_topic_ = declare_parameter<std::string>(
+      "cliff_edge_points_raw_topic", "~/cliff_edge_points_raw");
     // 边坡分档阈值：唯一真源 = perception_common/config/params.yaml 的 /** 共享段
     // （与 pothole_detection 一致），声明为「无默认值」——未提供则启动即失败。
     this->declare_parameter("edge_danger_dist", rclcpp::ParameterType::PARAMETER_DOUBLE);
@@ -157,6 +161,9 @@ public:
       create_publisher<sensor_msgs::msg::PointCloud2>(edge_cloud_topic, rclcpp::QoS(10));
     pub_edge_line_ =
       create_publisher<visualization_msgs::msg::MarkerArray>(edge_line_topic, rclcpp::QoS(10));
+    pub_cliff_points_raw_ =
+      create_publisher<autodth_perception_msgs::msg::CliffEdgePoints>(
+        cliff_points_raw_topic_, rclcpp::QoS(10));
     pub_edge_ =
       create_publisher<dth_messages::msg::EdgeWarning>(edge_topic_, rclcpp::QoS(10));
     // 网格可视化：transient_local 让后启动的 rviz 也能收到（发布一次即可）
@@ -173,11 +180,12 @@ public:
       "range_image_segmentation started (lidar_name=%s): input=%s, image=%dx%d, "
       "horizontal=[%.1f,%.1f]deg, vertical=[%.1f,%.1f]deg, "
       "max_range=%.1fm, gap_thresh=%.2fm(+%.3f/m), cliff_min_elev=%.1fdeg, "
-      "edge_warning=%s [danger<%.1fm, caution<%.1fm, heartbeat=%.1fHz, timeout=%.2fs]",
+      "edge_warning=%s [danger<%.1fm, caution<%.1fm, heartbeat=%.1fHz, timeout=%.2fs], "
+      "cliff_points_raw=%s",
       lidar_name_.c_str(), input_topic_.c_str(), cols_, rows_, horiz_min_, horiz_max_,
       vert_min_, vert_max_, max_range_, gap_thresh_, gap_slope_, cliff_min_elev_,
       edge_topic_.c_str(), edge_danger_dist_, edge_caution_dist_, edge_heartbeat_hz_,
-      edge_timeout_s_);
+      edge_timeout_s_, cliff_points_raw_topic_.c_str());
     RCLCPP_INFO(get_logger(), "定向检测门控: %s（%s）",
                 motion_gate_enable_ ? "on" : "off", gate_->describe().c_str());
     RCLCPP_INFO(get_logger(), "障碍物框过滤: %s（box_topic=%s, margin=%.2fm）",
@@ -218,6 +226,7 @@ private:
                            perception_common::toString(gate_->side()),
                            perception_common::toString(motion));
       publishSafeEdge();
+      publishCliffPointsRaw(msg->header, nullptr);
       return;
     }
 
@@ -656,12 +665,35 @@ private:
 
     pub_edge_line_->publish(array);
 
-    // ---- 边坡告警（原始告警，由 warning_fusion 合并发布契约话题）----
+    // ---- 原始边坡边沿点（CliffEdgePoints），供融合/消抖节点汇总发布 ----
+    publishCliffPointsRaw(header, &edge_clustered);
+
+    // ---- 边坡告警（原始告警，内部中间话题）----
     publishEdgeWarning(edge_clustered, header);
   }
 
-  // 根据本帧边缘点云计算并发布原始边坡告警（由 warning_fusion 合并为契约话题）。
-  // src_header 透传源点云 header：stamp 供停车触发帧对齐，frame_id 仍由 publishEdgeLocked 统一填。
+  // 发布原始边坡边沿点（按方位角排序的三维点；edge 为空指针时发布空数组心跳）。
+  void publishCliffPointsRaw(const std_msgs::msg::Header & header,
+                             const pcl::PointCloud<pcl::PointXYZI> * edge)
+  {
+    autodth_perception_msgs::msg::CliffEdgePoints msg;
+    msg.header = header;
+    if (msg.header.frame_id.empty()) msg.header.frame_id = frame_id_;
+    if (edge != nullptr) {
+      msg.points.reserve(edge->points.size());
+      for (const auto & p : edge->points) {
+        geometry_msgs::msg::Point q;
+        q.x = p.x;
+        q.y = p.y;
+        q.z = p.z;
+        msg.points.push_back(q);
+      }
+    }
+    pub_cliff_points_raw_->publish(msg);
+  }
+
+  // 根据本帧边缘点云计算并发布原始边坡告警（内部中间话题）。
+  // src_header 透传源点云 header：stamp 与检测帧对齐，frame_id 仍由 publishEdgeLocked 统一填。
   void publishEdgeWarning(const pcl::PointCloud<pcl::PointXYZI> & edge,
                           const std_msgs::msg::Header & src_header)
   {
@@ -822,6 +854,7 @@ private:
   std::string input_topic_;
   std::string frame_id_;
   std::string edge_topic_;
+  std::string cliff_points_raw_topic_;
   double edge_danger_dist_ = 1.8;
   double edge_caution_dist_ = 3.0;
   double edge_heartbeat_hz_ = 10.0;
@@ -845,6 +878,7 @@ private:
   rclcpp::Publisher<visualization_msgs::msg::MarkerArray>::SharedPtr pub_edge_line_;
   rclcpp::Publisher<visualization_msgs::msg::MarkerArray>::SharedPtr pub_grid_;
   rclcpp::Publisher<dth_messages::msg::EdgeWarning>::SharedPtr pub_edge_;
+  rclcpp::Publisher<autodth_perception_msgs::msg::CliffEdgePoints>::SharedPtr pub_cliff_points_raw_;
   rclcpp::TimerBase::SharedPtr edge_heartbeat_timer_;
 
   // ---- 边坡告警心跳状态（onCloud 与心跳定时器共享，加锁保护）---- //

@@ -29,6 +29,7 @@
 #include <box_msg/msg/box.hpp>
 #include <dth_messages/msg/obstacle_warning.hpp>
 #include <perception_common/motion_state.hpp>
+#include <perception_common/box_iou.hpp>
 
 #include <pcl_conversions/pcl_conversions.h>
 #include <pcl/point_cloud.h>
@@ -140,6 +141,12 @@ public:
     min_cluster_size_ = declare_parameter<int>("min_cluster_size", 10);
     max_cluster_size_ = declare_parameter<int>("max_cluster_size", 100000);
     publish_ground_grid_ = declare_parameter<bool>("publish_ground_grid", true);
+    // 连续帧同一障碍物判定：当前帧包围盒与上一帧所有包围盒的最大 BEV IoU ≥ 该值
+    iou_match_threshold_ = declare_parameter<double>("iou_match_threshold", 0.3);
+    iou_match_threshold_ = std::clamp(iou_match_threshold_, 0.0, 1.0);
+    // 中心点位移过滤：即使 IoU 达标，中心变化太大也不视为同一障碍物（m，0=关闭）
+    center_match_max_dist_ = declare_parameter<double>("center_match_max_dist", 0.5);
+    if (center_match_max_dist_ < 0.0) center_match_max_dist_ = 0.0;
 
     sub_ = create_subscription<sensor_msgs::msg::PointCloud2>(
       input_topic_, rclcpp::SensorDataQoS(),
@@ -275,6 +282,8 @@ private:
                            "%s 门控跳过障碍物检测（运动方向 %s），发布安全默认值",
                            perception_common::toString(gate_->side()),
                            perception_common::toString(motion));
+      prev_boxes_.clear();
+      has_prev_boxes_ = false;
       publishSafeObstacle();
       return;
     }
@@ -426,11 +435,35 @@ private:
       geoms.push_back(geom);
     }
 
+    // ---- 连续帧包围盒匹配（BEV IoU）：与上一帧任一框高重合 → 视为同一障碍物，标记为黄色 ----
+    std::vector<bool> matched(boxs.box.size(), false);
+    if (has_prev_boxes_) {
+      for (size_t i = 0; i < boxs.box.size(); ++i) {
+        const auto & b = boxs.box[i];
+        bool hit = false;
+        for (const auto & pb : prev_boxes_) {
+          const double iou = perception_common::orientedBoxIoU(
+            b.x, b.y, b.w, b.l, b.rt, pb.x, pb.y, pb.w, pb.l, pb.rt);
+          if (iou < iou_match_threshold_) continue;
+          const double dx = b.x - pb.x;
+          const double dy = b.y - pb.y;
+          const double dz = b.z - pb.z;
+          const double center_dist = std::sqrt(dx * dx + dy * dy + dz * dz);
+          if (center_match_max_dist_ > 0.0 && center_dist > center_match_max_dist_) continue;
+          hit = true;
+          break;
+        }
+        matched[i] = hit;
+      }
+    }
+    prev_boxes_ = boxs.box;
+    has_prev_boxes_ = !prev_boxes_.empty();
+
     // ---- 发布 ----
     publishCloud(msg->header, obstacle);
     publishGroundGrid(msg->header, cells);
     pub_boxs_->publish(boxs);
-    pub_marker_->publish(boxsToMarkerArray(boxs, frame_id_));
+    pub_marker_->publish(boxsToMarkerArray(boxs, frame_id_, matched));
     publishObstacleWarning(boxs, geoms, msg->header);
 
     RCLCPP_INFO_THROTTLE(
@@ -553,9 +586,11 @@ private:
     pub_ground_grid_->publish(cloud_msg);
   }
 
-  // 将 Boxs 转成 rviz MarkerArray：半透明面 + 白色线框 + 顶点小球 + 距离文字
+  // 将 Boxs 转成 rviz MarkerArray：半透明面 + 线框 + 顶点小球 + 距离文字
+  // matched[i]=true（与上一帧 IoU 高，视为同一障碍物）的框用黄色，其余保持原样式
   visualization_msgs::msg::MarkerArray boxsToMarkerArray(
-    const box_msg::msg::Boxs & boxs, const std::string & frame_id)
+    const box_msg::msg::Boxs & boxs, const std::string & frame_id,
+    const std::vector<bool> & matched)
   {
     visualization_msgs::msg::MarkerArray marker_array;
 
@@ -586,7 +621,12 @@ private:
     };
 
     int id = 1;
-    for (const auto & b : boxs.box) {
+    for (size_t bi = 0; bi < boxs.box.size(); ++bi) {
+      const auto & b = boxs.box[bi];
+      const bool is_matched = (bi < matched.size()) ? matched[bi] : false;
+      const float base_r = is_matched ? 1.0f : 1.0f;
+      const float base_g = is_matched ? 1.0f : 0.4f;
+      const float base_b = is_matched ? 0.0f : 0.1f;
       const float hx = b.w * 0.5f;
       const float hy = b.l * 0.5f;
       const float hz = b.h * 0.5f;
@@ -614,9 +654,9 @@ private:
       face.scale.y = b.l;
       face.scale.z = b.h;
       face.color.a = 0.35f;
-      face.color.r = 1.0f;
-      face.color.g = 0.4f;
-      face.color.b = 0.1f;
+      face.color.r = base_r;
+      face.color.g = base_g;
+      face.color.b = base_b;
       marker_array.markers.push_back(face);
 
       // 2) 白色线框
@@ -630,7 +670,7 @@ private:
       wire.color.a = 1.0f;
       wire.color.r = 1.0f;
       wire.color.g = 1.0f;
-      wire.color.b = 1.0f;
+      wire.color.b = is_matched ? 0.0f : 1.0f;  // 匹配同一障碍物 → 黄色，否则白色
       wire.points.reserve(24);
       for (const auto & e : edges) {
         geometry_msgs::msg::Point p1, p2;
@@ -646,9 +686,9 @@ private:
         make_marker("elevation_box_corner", visualization_msgs::msg::Marker::SPHERE_LIST, id);
       corner.scale.x = corner.scale.y = corner.scale.z = 0.12;
       corner.color.a = 1.0f;
-      corner.color.r = 1.0f;
-      corner.color.g = 0.4f;
-      corner.color.b = 0.1f;
+      corner.color.r = base_r;
+      corner.color.g = base_g;
+      corner.color.b = base_b;
       corner.points.reserve(8);
       for (int k = 0; k < 8; ++k) {
         geometry_msgs::msg::Point pt;
@@ -675,7 +715,7 @@ private:
       text.color.a = 1.0f;
       text.color.r = 1.0f;
       text.color.g = 1.0f;
-      text.color.b = 1.0f;
+      text.color.b = is_matched ? 0.0f : 1.0f;
       marker_array.markers.push_back(text);
 
       ++id;
@@ -847,6 +887,10 @@ private:
   double obstacle_danger_dist_ = 0.0;  // 障碍物急停距离（米），仅日志展示；实际急停由 warning_fusion 判定
   int obstacle_type_ = 3;              // 强制指定的类别（1 人员 / 2 车辆 / 3 其他）
   bool motion_gate_enable_ = true;
+  double iou_match_threshold_ = 0.3;   // 连续帧同一障碍物判定：BEV IoU 阈值
+  double center_match_max_dist_ = 0.5; // 匹配时允许的两帧包围盒中心点最大位移（m，0=关闭）
+  std::vector<box_msg::msg::Box> prev_boxes_;  // 上一帧包围盒（用于 IoU 匹配）
+  bool has_prev_boxes_ = false;
 
   // ---- 订阅 / 发布 ---- //
   rclcpp::Subscription<sensor_msgs::msg::PointCloud2>::SharedPtr sub_;

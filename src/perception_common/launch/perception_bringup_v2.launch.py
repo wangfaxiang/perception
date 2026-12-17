@@ -15,8 +15,9 @@ warning_fusion 的障碍物来源已切到 elevation_obstacle_detection。
   1) pointcloud_preprocess 点云预处理(扬尘过滤+降采样+高度平滑) -> /<side>/leveled_filtered_smoothed
   2) range_image_segmentation 边坡/沟壑检测 -> /<side>/ditch_cloud、/<side>/ditch_line
   3) elevation_obstacle_detection 局部高程差障碍物检测 -> /<side>/elevation_obstacle/...（warning_fusion 障碍物来源）
-  4) warning_fusion       报警融合（/perception/{edge_warning,obstacle_warning,stop_command}
-                          契约三话题的唯一发布者）
+  4) warning_fusion       检测信息发布（消抖后的
+                          /perception/object_recognition/detection/{front,rear}/objects、
+                          /perception/cliff_edge/{front,rear}/points）
   5) rviz2 ×2             可视化        front.rviz / rear.rviz
 
 用法：
