@@ -10,6 +10,8 @@ warning_fusion 的障碍物来源已切到 elevation_obstacle_detection。
        use_bag:=false  启动真实雷达驱动：默认镭神 lslidar_driver（前后双雷达），
                       lidar_driver:=rslidar 可切速腾 rslidar_sdk
        （两个 bag 里的话题名已是 /front/rslidar_points、/rear/rslidar_points，无需 remap）
+  0.5) 雷达数据流监测：前后雷达各一个 lidar_status_monitor 节点，
+       订阅 /<side>/lidar_heartbeat -> 发布 /sensing/lidar/<side>/stream_alive（std_msgs/Bool）
   （点云调平已下沉到雷达驱动：lslidar 配置中的 pitch/roll/yaw 预处理，
     驱动直接发布调平后的 /<side>/rslidar_points，不再启动 lidar_leveling 节点）
   1) pointcloud_preprocess 点云预处理(扬尘过滤+降采样+高度平滑) -> /<side>/leveled_filtered_smoothed
@@ -124,10 +126,34 @@ def _launch_setup(context):
                 )
             )
         else:
-            # 默认镭神：前后各一个驱动节点 + lidar_status_monitor
+            # 默认镭神：前后各一个驱动节点；监测节点由下面 0.5) 统一启动
+            # （传入 start_status_monitor:=false 避免与驱动 launch 内的监测节点重复）
             # 话题 /front/rslidar_points、/rear/rslidar_points（与 bag 及下游链路一致）
             actions.append(LogInfo(msg='[bringup] 数据源: lslidar_driver 雷达驱动（镭神，前后双雷达）'))
-            actions.append(_include('lslidar_driver', 'lslidar_ls_double_launch.py'))
+            actions.append(_include('lslidar_driver', 'lslidar_ls_double_launch.py',
+                                    {'start_status_monitor': 'false'}))
+
+    # ---------- 0.5) 雷达数据流监测：前后各一个节点 ----------
+    # 订阅驱动心跳 /<side>/lidar_heartbeat，周期发布数据流是否存活
+    # （std_msgs/Bool：true=正常，false=断流/尚未收到数据）到 /sensing/lidar/<side>/stream_alive
+    actions.append(LogInfo(msg='[bringup] 雷达数据流监测: lidar_status_monitor front + rear'))
+    for side in ('front', 'rear'):
+        actions.append(
+            Node(
+                package='lidar_status_monitor',
+                executable='lidar_status_monitor_node',
+                name='lidar_status_monitor_node',
+                namespace=side,
+                parameters=[{
+                    'lidar_name': side,
+                    'input_topic': 'lidar_heartbeat',
+                    'status_topic': f'/sensing/lidar/{side}/stream_alive',
+                    'timeout_s': 1.0,
+                    'publish_hz': 10.0,
+                }],
+                output='screen',
+            )
+        )
 
     # ---------- 1~4) 感知链路（调平已在驱动内完成，输入 /<side>/rslidar_points） ----------
 

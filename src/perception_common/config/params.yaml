@@ -17,7 +17,7 @@
 
     # ---- 障碍物（elevation_obstacle_detection）----
     obstacle_warn_dist: 3.0     # 最近障碍物距离 ≤ 该值才作为「威胁物」上报
-    obstacle_danger_dist: 2.6   # 急停距离阈值（检测实例日志分档用）
+    obstacle_danger_dist: 2.8   # 消抖后障碍物最近距离 ≤ 该值 → /perception/stop_command stop=true
 
 # ============ 检测信息发布节点（消抖后的 /perception/* 唯一发布者）============
 # 订阅检测实例的原始结果:
@@ -29,7 +29,8 @@
 #   /perception/object_recognition/detection/rear/objects   autoware_perception_msgs/DetectedObjects
 #   /perception/cliff_edge/front/points                     autodth_perception_msgs/CliffEdgePoints
 #   /perception/cliff_edge/rear/points                      autodth_perception_msgs/CliffEdgePoints
-# 不再发布停车信号 /perception/stop_command（停车决策交下游）。
+#   /perception/stop_command                                dth_messages/StopCommand
+#     消抖后的障碍物中任一目标最近距离 ≤ obstacle_danger_dist → stop=true
 warning_fusion:
   ros__parameters:
     # ---- 输出话题（前/后雷达分路）----
@@ -37,6 +38,7 @@ warning_fusion:
     rear_objects_topic: "/perception/object_recognition/detection/rear/objects"
     front_cliff_topic: "/perception/cliff_edge/front/points"
     rear_cliff_topic: "/perception/cliff_edge/rear/points"
+    stop_command_topic: "/perception/stop_command"
 
     # ---- 原始检测来源（检测节点私有话题）----
     front_boxs_topic: "/front/elevation_obstacle/boxs"
@@ -58,3 +60,5 @@ warning_fusion:
     center_match_max_dist: 0.3  # 匹配时允许的两帧包围盒中心点最大三维位移（m，0=关闭）
     debounce_frames: 2          # 障碍物：连续 N 帧匹配同一目标才确认输出；边坡：连续 N 个新非空帧
     release_debounce_frames: 2  # 障碍物：连续 N 帧未匹配就删除；边坡：连续 N 个无检测周期清空
+    stop_on_danger: true        # false = 只发布检测信息，不置 stop_command.stop
+    stop_description_max_obstacles: 3  # description 每侧最多列出的障碍物条数

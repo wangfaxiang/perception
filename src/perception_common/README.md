@@ -9,7 +9,7 @@
 | 检测信息发布（消抖）+ 唯一发布者 | `src/warning_fusion_node.cpp` | 全系统唯一的 `/perception/*` 输出发布者 |
 | 共享阈值参数（唯一真源） | `config/params.yaml` 顶部 `/**` 段 | 所有感知节点（launch 里一并加载） |
 
-## 输出话题（不再发布停车信号）
+## 输出话题
 
 | 话题 | 类型 | 说明 |
 | --- | --- | --- |
@@ -17,9 +17,9 @@
 | `/perception/object_recognition/detection/rear/objects` | `autoware_perception_msgs/DetectedObjects` | 后雷达消抖后障碍物检测信息 |
 | `/perception/cliff_edge/front/points` | `autodth_perception_msgs/CliffEdgePoints` | 前雷达消抖后边坡边沿点 |
 | `/perception/cliff_edge/rear/points` | `autodth_perception_msgs/CliffEdgePoints` | 后雷达消抖后边坡边沿点 |
+| `/perception/stop_command` | `dth_messages/StopCommand` | 消抖后障碍物中任一目标最近距离 ≤ `obstacle_danger_dist` 时 `stop=true` |
 
-- 感知模块**不再发布** `/perception/stop_command`（停车决策交下游）；旧的
-  `/perception/edge_warning`、`/perception/obstacle_warning` 也由标准检测消息替代。
+- 旧的 `/perception/edge_warning`、`/perception/obstacle_warning` 由标准检测消息替代。
 - 每路按 `heartbeat_hz`（默认 10Hz）周期发布，无目标时发布空消息心跳
   （`objects` / `points` 为空数组）。
 - 有检测时 `header.frame_id` 沿用源检测的雷达坐标系（如 `front_rslidar`）；

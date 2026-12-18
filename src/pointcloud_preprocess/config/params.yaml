@@ -16,6 +16,7 @@ pointcloud_preprocess_front:
   ros__parameters:
     lidar_name: "front"
     input_topic: "/front/rslidar_points"            # 订阅：调平后点云
+    # input_topic: "/front/rslidar_points_leveled"            # 订阅：调平后点云    
     output_topic: "/front/leveled_filtered_smoothed"        # 发布：高度平滑后点云（障碍物检测输入）
     dust_filtered_topic: "/front/leveled_dust_filtered"     # 发布：除尘后点云
     downsampled_topic: "/front/leveled_downsampled"         # 发布：降采样后点云
@@ -83,6 +84,7 @@ pointcloud_preprocess_rear:
   ros__parameters:
     lidar_name: "rear"
     input_topic: "/rear/rslidar_points"
+    # input_topic: "/rear/rslidar_points_leveled"
     output_topic: "/rear/leveled_filtered_smoothed"
     dust_filtered_topic: "/rear/leveled_dust_filtered"
     downsampled_topic: "/rear/leveled_downsampled"
