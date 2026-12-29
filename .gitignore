@@ -40,3 +40,10 @@ rosbag2_2026_09_21/rosbag2_xuanya/metadata.yaml
 rosbag2_qianhouduibi/metadata.yaml
 rosbag2_2026_10_15_leishen1/metadata.yaml
 rosbag2_2026_10_15_leishen2/metadata.yaml
+rosbag2_2026_10_21-14_57_01/metadata.yaml
+rosbag2_2026_10_21-15_10_02/metadata.yaml
+autodth_*.tgz
+rosbag2_2026_10_29_stop.zip
+rosbag2_2026_10_29_stop/metadata.yaml
+src/perception_common/launch/__pycache__/*
+level_pcd/*
