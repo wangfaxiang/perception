@@ -96,6 +96,10 @@ namespace lslidar_driver {
         node_->get_parameter("roll", roll);
         node_->get_parameter("pitch", pitch);
         node_->get_parameter("yaw", yaw);
+        // 配置文件中的 roll/pitch/yaw 单位为角度(deg)，这里统一换算为弧度供旋转矩阵使用
+        roll = roll * M_PI / 180.0;
+        pitch = pitch * M_PI / 180.0;
+        yaw = yaw * M_PI / 180.0;
 
         node_->get_parameter("scan_start_angle", scan_start_angle);
         node_->get_parameter("scan_end_angle", scan_end_angle);
@@ -174,9 +178,9 @@ namespace lslidar_driver {
             LS_MSG << "x offset: " << x_offset << LS_END;
             LS_MSG << "y offset: " << y_offset << LS_END;
             LS_MSG << "z offset: " << z_offset << LS_END;
-            LS_MSG << "roll: " << roll << LS_END;
-            LS_MSG << "pitch: " << pitch << LS_END;
-            LS_MSG << "yaw: " << yaw << LS_END;
+            LS_MSG << "roll(deg): " << roll * 180.0 / M_PI << LS_END;
+            LS_MSG << "pitch(deg): " << pitch * 180.0 / M_PI << LS_END;
+            LS_MSG << "yaw(deg): " << yaw * 180.0 / M_PI << LS_END;
         }
 
         LS_SOCKET << "Only accepting packets from IP address: " << lidar_ip_string.c_str() << LS_END;

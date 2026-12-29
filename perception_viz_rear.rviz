@@ -78,7 +78,7 @@ Visualization Manager:
   Enabled: true
   Global Options:
     Background Color: 48; 48; 48
-    Fixed Frame: rear_rslidar
+    Fixed Frame: rear_lidar_link
     Frame Rate: 30
   Name: root
   Tools:

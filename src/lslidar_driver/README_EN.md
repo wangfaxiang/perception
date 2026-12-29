@@ -145,9 +145,9 @@ cx:                     # Ensure namespace matches corresponding launch files
       x_offset: 0.0               # X-axis translation (meters)
       y_offset: 0.0               # Y-axis translation (meters)
       z_offset: 0.0               # Z-axis translation (meters)
-      roll: 0.0                   # X-axis rotation (radians)
-      pitch: 0.0                  # Y-axis rotation (radians)
-      yaw: 0.0                    # Z-axis rotation (radians)
+      roll: 0.0                   # X-axis rotation (degrees)
+      pitch: 0.0                  # Y-axis rotation (degrees)
+      yaw: 0.0                    # Z-axis rotation (degrees)
 
       is_MatrixTransformation: false  # The preprocessing switch true uses the following two (4 * 4) matrices for conversion (if only converted once, one can be removed), false does not use
       transform_main:
@@ -273,7 +273,7 @@ cx:                     # Ensure namespace matches corresponding launch files
   - **`y_offset`**: Visualized as displacement along the green Y-axis in rviz2 (unit: m)  
   - **`z_offset`**: Visualized as displacement along the blue Z-axis in rviz2 (unit: m)  
   - **`roll`**:    Visualized as rotation about the red X-axis in rviz2 (unit: rad)  
-  - **`pitch`**:  Visualized as rotation about the green Y-axis in rviz2 (unit: rad)  
+  - **`pitch`**:  Visualized as rotation about the green Y-axis in rviz2 (unit: degrees, converted to radians internally)  
   - **`yaw`**:     Visualized as rotation about the blue Z-axis in rviz2 (unit: rad)
   
 - is_MatrixTransformation

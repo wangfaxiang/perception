@@ -23,6 +23,7 @@ front:
       
       # 点云处理参数
       is_add_frame: false         # 是否叠帧发布点云信息
+      downsample_to_65_lines: false  # 128线降65线: true 只发偶数线号和最后一根线(0,2,...,126,127)；false 发全部128线
       frame_id: "front_rslidar"   # 坐标系名称(与速腾前雷达一致)
       pointcloud_topic: "rslidar_points"  # 点云话题名(namespace front -> /front/rslidar_points)
       use_time_service: false     # 雷达是否使用授时(GPS PTP NTP)
@@ -38,9 +39,9 @@ front:
       x_offset: 0.0               # X轴平移(m)
       y_offset: 0.0               # Y轴平移(m)
       z_offset: 0.0               # Z轴平移(m)
-      roll: 0.0                   # X轴旋转(rad)
-      pitch: 0.436332313                  # Y轴旋转(rad)
-      yaw: -1.5707963267948966    # Z轴旋转(rad) = -90°(-π/2): 镭神前方在+y, 速腾前方在+x, 绕Z转-90°对齐
+      roll: 0.0                   # X轴旋转(deg)
+      pitch: 25.0                 # Y轴旋转(deg)
+      yaw: -90.0                  # Z轴旋转(deg): 镭神前方在+y, 速腾前方在+x, 绕Z转-90°对齐
 
       is_MatrixTransformation: false  # 预处理开关 true 使用以下两个(4*4)矩阵进行转换(若只转换一次，可将其中一个删除)
       transform_main:

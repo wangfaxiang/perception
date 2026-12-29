@@ -44,7 +44,15 @@
 #include <Eigen/Core>
 #include <Eigen/Geometry>
 
+#include <omp.h>
+
+#ifdef PCP_HAVE_CUDA
+#include "pointcloud_preprocess/gpu_preprocess.hpp"
+#endif
+
 #include <algorithm>
+#include <array>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -367,6 +375,35 @@ public:
     smooth_spatial_sigma_ = declare_parameter<double>("smooth_spatial_sigma", 0.0);
     smooth_height_sigma_ = declare_parameter<double>("smooth_height_sigma", 0.08);
 
+    // ---- 可选：按阶段耗时统计（默认关闭，仅调试用；每 profile_log_every 帧打印一次均值）----
+    profile_timing_ = declare_parameter<bool>("profile_timing", false);
+    profile_log_every_ = declare_parameter<int>("profile_log_every", 50);
+    if (profile_log_every_ < 1) profile_log_every_ = 1;
+
+    // ---- 并行/GPU 加速 ----
+    use_gpu_ = declare_parameter<bool>("use_gpu", true);
+    // 线程数默认 4：实测在已经跑 rviz/回放/多节点的机器上，16 线程会因抢占导致
+    // OpenMP barrier 拖尾（反而比单线程慢）；4 线程最优。设 0 用 OpenMP 默认值。
+    omp_threads_ = declare_parameter<int>("omp_threads", 4);
+    if (omp_threads_ > 0) omp_set_num_threads(omp_threads_);
+#ifdef PCP_HAVE_CUDA
+    if (use_gpu_) {
+      gpu_.reset(new pcp_gpu::GpuPreprocess());
+      gpu_ready_ = gpu_->init();
+      if (gpu_ready_) {
+        RCLCPP_INFO(this->get_logger(), "GPU preprocess enabled (CUDA: intensity+dust+voxel)");
+      } else {
+        RCLCPP_WARN(
+          this->get_logger(), "GPU preprocess init failed (%s), fallback to CPU",
+          gpu_->lastError());
+      }
+    }
+#else
+    if (use_gpu_) {
+      RCLCPP_INFO(this->get_logger(), "GPU preprocess unavailable (built without CUDA), using CPU");
+    }
+#endif
+
     // 点云为高频传感器数据：统一用 SensorDataQoS（best effort, depth 5）。
     // 下游（lidar_leveling/range_image/elevation）均以 SensorDataQoS 订阅；
     // 同时避免 RELIABLE 在大消息上的心跳/重传与写历史水位开销。
@@ -434,6 +471,14 @@ public:
 private:
   void onCloud(const sensor_msgs::msg::PointCloud2::SharedPtr msg)
   {
+    using clock = std::chrono::steady_clock;
+    clock::time_point tp = profile_timing_ ? clock::now() : clock::time_point{};
+    auto mark = [&](int idx) {
+        if (!profile_timing_) return;
+        const clock::time_point now = clock::now();
+        prof_ms_[idx] += std::chrono::duration<double, std::milli>(now - tp).count();
+        tp = now;
+      };
     // 中间/调试话题只有存在订阅者时才维护：0 订阅时不做拷贝、序列化与格式转换。
     const bool debug_dust = pub_dust_filtered_->get_subscription_count() > 0;
     const bool debug_downsampled = pub_downsampled_->get_subscription_count() > 0;
@@ -459,44 +504,70 @@ private:
     const bool do_intensity = enable_intensity_filter_ && !use_ground_cluster;
     const bool do_dust = enable_dust_filter_ && !use_ground_cluster;
 
-    // 强度过滤在最前：先标出低强度点（含连通膨胀），密度过滤只在其结果上统计
-    if (do_intensity) {
-      applyIntensityFilter(*src);
-      // 调试：发布被强度+连通性过滤剔除的点云（仅当有订阅者）
-      if (pub_intensity_filtered_out_->get_subscription_count() > 0) {
-        collectIntensityFilteredOut(*src);
-        fillCloudFromIndices(*src, dust_keep_idx_, intensity_out_buf_);
-        if (!frame_id_.empty()) intensity_out_buf_.header.frame_id = frame_id_;
-        pub_intensity_filtered_out_->publish(intensity_out_buf_);
+    // ---- GPU 快速路径：强度过滤 + 扬尘过滤 + 体素降采样（CUDA）----
+    // 前提：CUDA 可用、开启降采样与扬尘过滤、非 ground_cluster 管线、
+    // 无时序历史（history==0）、调试话题未订阅（CPU 路径才有索引）。
+    bool gpu_done = false;
+    if (gpu_ready_ && use_gpu_ && use_voxel && !use_ground_cluster && do_dust &&
+      dust_filter_history_frames_ == 0 && !debug_dust)
+    {
+      gpu_done = runGpuPreprocess(*src, compact_msg_);
+      if (gpu_done) {
+        if (debug_downsampled) {
+          pub_downsampled_->publish(compact_msg_);
+        }
+        cloud_ds_->clear();
+        pcl::fromROSMsg(compact_msg_, *cloud_ds_);
       }
+    } else if (gpu_ready_ && use_gpu_ && debug_dust && use_voxel &&
+      !use_ground_cluster && do_dust)
+    {
+      RCLCPP_WARN_THROTTLE(
+        get_logger(), *get_clock(), 5000,
+        "dust_filtered 调试话题被订阅，本次回退 CPU 路径（订阅取消后自动恢复 GPU）");
     }
+    mark(0);  // 强度过滤（GPU 路径额外包含除尘与降采样）
 
-    if (use_voxel) {
-      // 快速路径：扬尘判定 + 体素质心累加，PCL 只接触降采样后的小点云
-      if (do_dust) {
-        countDustBins(*src);
-        applyDustThenVoxel(*src, debug_dust);
-        if (debug_dust) {
-          fillCloudFromIndices(*src, dust_keep_idx_, dust_buf_);
-          if (!frame_id_.empty()) dust_buf_.header.frame_id = frame_id_;
-          pub_dust_filtered_->publish(dust_buf_);
+    if (!gpu_done) {
+      // 强度过滤在最前：先标出低强度点（含连通膨胀），密度过滤只在其结果上统计
+      if (do_intensity) {
+        applyIntensityFilter(*src);
+        // 调试：发布被强度+连通性过滤剔除的点云（仅当有订阅者）
+        if (pub_intensity_filtered_out_->get_subscription_count() > 0) {
+          collectIntensityFilteredOut(*src);
+          fillCloudFromIndices(*src, dust_keep_idx_, intensity_out_buf_);
+          if (!frame_id_.empty()) intensity_out_buf_.header.frame_id = frame_id_;
+          pub_intensity_filtered_out_->publish(intensity_out_buf_);
         }
-        updateDustHistory();
+      }
+      mark(0);  // 强度过滤（CPU 路径）
+
+      if (use_voxel) {
+        // 快速路径：扬尘判定 + 体素质心累加，PCL 只接触降采样后的小点云
+        if (do_dust) {
+          countDustBins(*src);
+          applyDustThenVoxel(*src, debug_dust);
+          if (debug_dust) {
+            fillCloudFromIndices(*src, dust_keep_idx_, dust_buf_);
+            if (!frame_id_.empty()) dust_buf_.header.frame_id = frame_id_;
+            pub_dust_filtered_->publish(dust_buf_);
+          }
+          updateDustHistory();
+        } else {
+          dust_history_.clear();
+          voxelizeAll(*src);
+          if (debug_dust) {
+            if (!frame_id_.empty()) src->header.frame_id = frame_id_;
+            pub_dust_filtered_->publish(*src);  // 关闭除尘：直通发布输入
+          }
+        }
+        buildVoxelCloud(*src, compact_msg_);
+        if (debug_downsampled) {
+          pub_downsampled_->publish(compact_msg_);
+        }
+        cloud_ds_->clear();
+        pcl::fromROSMsg(compact_msg_, *cloud_ds_);
       } else {
-        dust_history_.clear();
-        voxelizeAll(*src);
-        if (debug_dust) {
-          if (!frame_id_.empty()) src->header.frame_id = frame_id_;
-          pub_dust_filtered_->publish(*src);  // 关闭除尘：直通发布输入
-        }
-      }
-      buildVoxelCloud(*src, compact_msg_);
-      if (debug_downsampled) {
-        pub_downsampled_->publish(compact_msg_);
-      }
-      cloud_ds_->clear();
-      pcl::fromROSMsg(compact_msg_, *cloud_ds_);
-    } else {
       // 回退路径：关闭降采样时保持整帧处理（除尘关闭则零拷贝直通）
       const sensor_msgs::msg::PointCloud2 * dust_filtered = src;
       if (do_dust) {
@@ -536,26 +607,33 @@ private:
         pub_downsampled_->publish(downsampled_msg_);
       }
     }
-
-    // 4) 统计离群点过滤（剔除孤立噪点/扬尘残留）
-    pcl::PointCloud<pcl::PointXYZI>::Ptr denoised = cloud_ds_;
-    if (enable_outlier_filter_ &&
-        cloud_ds_->size() > static_cast<std::size_t>(outlier_mean_k_))
-    {
-      cloud_denoised_->clear();
-      pcl::StatisticalOutlierRemoval<pcl::PointXYZI> sor;
-      sor.setInputCloud(cloud_ds_);
-      sor.setMeanK(outlier_mean_k_);
-      sor.setStddevMulThresh(outlier_std_mul_);
-      sor.filter(*cloud_denoised_);
-      denoised = cloud_denoised_;
+      mark(1);  // CPU 路径：除尘 + 体素化/fromROSMsg
     }
 
-    // 5) 高度平滑（水平邻域高度平均）
-    pcl::PointCloud<pcl::PointXYZI>::Ptr output = denoised;
-    if (enable_smooth_) {
-      smoothHeightCloud(denoised, cloud_smooth_);
-      output = cloud_smooth_;
+    // 4) 统计离群点过滤 + 5) 高度平滑（GPU 路径已在设备端算完）
+    pcl::PointCloud<pcl::PointXYZI>::Ptr output;
+    if (gpu_done) {
+      output = cloud_gpu_result_;
+      mark(2);
+      mark(3);
+    } else {
+      // 4) 统计离群点过滤（剔除孤立噪点/扬尘残留）
+      pcl::PointCloud<pcl::PointXYZI>::Ptr denoised = cloud_ds_;
+      if (enable_outlier_filter_ &&
+          cloud_ds_->size() > static_cast<std::size_t>(outlier_mean_k_))
+      {
+        statisticalOutlierRemovalOmp(cloud_ds_, cloud_denoised_);
+        denoised = cloud_denoised_;
+      }
+      mark(2);  // 统计离群点过滤
+
+      // 5) 高度平滑（水平邻域高度平均）
+      output = denoised;
+      if (enable_smooth_) {
+        smoothHeightCloud(denoised, cloud_smooth_);
+        output = cloud_smooth_;
+      }
+      mark(3);  // 高度平滑
     }
 
     // 发布最终点云（仅当有订阅者；订阅者上线后下一帧即恢复发布）
@@ -565,6 +643,27 @@ private:
       output_msg_.header.frame_id =
         frame_id_.empty() ? src->header.frame_id : frame_id_;
       pub_->publish(output_msg_);
+    }
+    mark(4);  // 输出序列化 + 发布
+
+    if (profile_timing_) {
+      ++profile_frames_;
+      if (profile_frames_ >= profile_log_every_) {
+        const double n = static_cast<double>(profile_frames_);
+        double total = 0.0;
+        for (double v : prof_ms_) total += v;
+        RCLCPP_INFO(
+          this->get_logger(),
+          "[profile] avg ms/frame (n=%d, in_pts=%u, ds_pts=%zu): "
+          "intensity=%.2f dust+voxel=%.2f sor=%.2f smooth=%.2f output=%.2f | total=%.2f",
+          profile_frames_,
+          static_cast<unsigned>(msg->width * msg->height),
+          cloud_ds_->size(),
+          prof_ms_[0] / n, prof_ms_[1] / n, prof_ms_[2] / n, prof_ms_[3] / n,
+          prof_ms_[4] / n, total / n);
+        prof_ms_.fill(0.0);
+        profile_frames_ = 0;
+      }
     }
   }
 
@@ -1262,6 +1361,221 @@ private:
     }
   }
 
+  // 统计离群点过滤：与 pcl::StatisticalOutlierRemoval 同算法（到 k 近邻的平均距离，
+  // 超过 mean + std_mul*stddev 的点剔除），但用 OpenMP 并行 kNN 查询。
+  // （pcl::KdTreeFLANN::nearestKSearch 为 const，内部局部缓冲，可并发调用。）
+  void statisticalOutlierRemovalOmp(
+    const pcl::PointCloud<pcl::PointXYZI>::Ptr & input,
+    pcl::PointCloud<pcl::PointXYZI>::Ptr & output)
+  {
+    output->clear();
+    const int n = static_cast<int>(input->size());
+    const int k = outlier_mean_k_;
+    if (n <= k + 1) {
+      *output = *input;
+      return;
+    }
+
+    sor_kdtree_.setInputCloud(input);
+    sor_distances_.assign(static_cast<std::size_t>(n), 0.0f);
+    int valid = 0;
+
+    #pragma omp parallel
+    {
+      std::vector<int> nn_idx(static_cast<std::size_t>(k) + 1);
+      std::vector<float> nn_d(static_cast<std::size_t>(k) + 1);
+      int local_valid = 0;
+      #pragma omp for schedule(static)
+      for (int i = 0; i < n; ++i) {
+        const auto & p = (*input)[static_cast<std::size_t>(i)];
+        if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z)) {
+          sor_distances_[static_cast<std::size_t>(i)] = 0.0f;
+          continue;
+        }
+        const int found = sor_kdtree_.nearestKSearch(p, k + 1, nn_idx, nn_d);
+        if (found <= 0) {
+          sor_distances_[static_cast<std::size_t>(i)] = 0.0f;
+          continue;
+        }
+        double dist_sum = 0.0;
+        int cnt = 0;
+        for (int j = 0; j < found && cnt < k; ++j) {
+          if (nn_idx[static_cast<std::size_t>(j)] == i) continue;  // 跳过查询点自身
+          dist_sum += std::sqrt(static_cast<double>(nn_d[static_cast<std::size_t>(j)]));
+          ++cnt;
+        }
+        if (cnt == 0) {
+          sor_distances_[static_cast<std::size_t>(i)] = 0.0f;
+          continue;
+        }
+        // 与 PCL 一致：固定除以 mean_k
+        sor_distances_[static_cast<std::size_t>(i)] =
+          static_cast<float>(dist_sum / static_cast<double>(k));
+        ++local_valid;
+      }
+      #pragma omp atomic
+      valid += local_valid;
+    }
+
+    if (valid < 2) {
+      *output = *input;
+      return;
+    }
+
+    double sum = 0.0, sq_sum = 0.0;
+    for (int i = 0; i < n; ++i) {
+      const double d = static_cast<double>(sor_distances_[static_cast<std::size_t>(i)]);
+      sum += d;
+      sq_sum += d * d;
+    }
+    const double mean = sum / static_cast<double>(valid);
+    const double variance =
+      (sq_sum - sum * sum / static_cast<double>(valid)) /
+      (static_cast<double>(valid) - 1.0);
+    const double stddev = std::sqrt(std::max(0.0, variance));
+    const double threshold = mean + outlier_std_mul_ * stddev;
+
+    output->points.resize(static_cast<std::size_t>(n));
+    int out_n = 0;
+    for (int i = 0; i < n; ++i) {
+      if (static_cast<double>(sor_distances_[static_cast<std::size_t>(i)]) > threshold) {
+        continue;
+      }
+      (*output)[static_cast<std::size_t>(out_n++)] = (*input)[static_cast<std::size_t>(i)];
+    }
+    output->points.resize(static_cast<std::size_t>(out_n));
+    output->width = static_cast<std::uint32_t>(out_n);
+    output->height = 1;
+    output->is_dense = input->is_dense;
+  }
+
+  // GPU 预处理：强度过滤 + 扬尘过滤 + 体素降采样，输出紧凑体素点云（x,y,z,intensity）
+  bool runGpuPreprocess(
+    const sensor_msgs::msg::PointCloud2 & input,
+    sensor_msgs::msg::PointCloud2 & compact_out)
+  {
+#ifdef PCP_HAVE_CUDA
+    if (!gpu_ || !gpu_ready_) return false;
+
+    int ox = -1, oy = -1, oz = -1, oi = -1;
+    for (const auto & f : input.fields) {
+      if (f.datatype != sensor_msgs::msg::PointField::FLOAT32) continue;
+      if (f.name == "x") ox = static_cast<int>(f.offset);
+      else if (f.name == "y") oy = static_cast<int>(f.offset);
+      else if (f.name == "z") oz = static_cast<int>(f.offset);
+      else if (f.name == "intensity") oi = static_cast<int>(f.offset);
+    }
+    if (ox < 0 || oy < 0 || oz < 0) return false;
+
+    const int n = static_cast<int>(input.width) * static_cast<int>(input.height);
+    if (n <= 0 || input.data.empty()) return false;
+
+    pcp_gpu::IntensityParams ip;
+    ip.threshold = intensity_threshold_;
+    ip.connect_radius = intensity_connect_radius_;
+    ip.min_cluster_size = intensity_min_cluster_size_;
+    const double cos_az = std::cos(intensity_protect_azimuth_deg_ * kDeg2Rad);
+    ip.protect_cos_az2 = cos_az * cos_az;
+    ip.protect_tan_el = std::tan(intensity_protect_elevation_deg_ * kDeg2Rad);
+
+    pcp_gpu::DustParams dp;
+    dp.horiz_angle_res_deg = dust_horiz_angle_res_deg_;
+    dp.vert_angle_res_deg = dust_vert_angle_res_deg_;
+    dp.range_res = dust_range_res_;
+    dp.range_growth = dust_range_growth_;
+    dp.min_density = dust_min_density_;
+
+    pcp_gpu::PostParams post;
+    post.do_sor = enable_outlier_filter_;
+    post.sor_k = outlier_mean_k_;
+    post.sor_std_mul = outlier_std_mul_;
+    post.do_smooth = enable_smooth_;
+    post.smooth_k = smooth_k_neighbors_;
+    post.sigma_s = smooth_spatial_sigma_;
+    post.sigma_z = smooth_height_sigma_;
+
+    const bool want_removed = pub_intensity_filtered_out_->get_subscription_count() > 0;
+
+    if (!gpu_->process(
+        input.data.data(), n, static_cast<int>(input.point_step),
+        ox, oy, oz, oi,
+        enable_intensity_filter_, ip,
+        true, dp,
+        downsample_leaf_size_,
+        post,
+        gpu_voxels_,
+        gpu_final_,
+        want_removed ? &gpu_removed_raw_ : nullptr,
+        want_removed ? &gpu_removed_count_ : nullptr))
+    {
+      RCLCPP_WARN_THROTTLE(
+        get_logger(), *get_clock(), 5000,
+        "GPU preprocess failed (%s), fallback to CPU", gpu_->lastError());
+      return false;
+    }
+
+    // GPU 最终点云（SOR + 平滑后）→ PCL 点云
+    cloud_gpu_result_->clear();
+    cloud_gpu_result_->points.resize(gpu_final_.size());
+    for (std::size_t k = 0; k < gpu_final_.size(); ++k) {
+      pcl::PointXYZI p;
+      p.x = gpu_final_[k].x;
+      p.y = gpu_final_[k].y;
+      p.z = gpu_final_[k].z;
+      p.intensity = gpu_final_[k].intensity;
+      (*cloud_gpu_result_)[k] = p;
+    }
+    cloud_gpu_result_->width = static_cast<std::uint32_t>(gpu_final_.size());
+    cloud_gpu_result_->height = 1;
+    cloud_gpu_result_->is_dense = true;
+
+    // 调试话题：强度过滤剔除点云（保留原字段布局，仅当有订阅者）
+    if (want_removed) {
+      sensor_msgs::msg::PointCloud2 & out = intensity_out_buf_;
+      out.header = input.header;
+      if (!frame_id_.empty()) out.header.frame_id = frame_id_;
+      out.height = 1;
+      out.width = gpu_removed_count_;
+      out.fields = input.fields;
+      out.is_bigendian = input.is_bigendian;
+      out.point_step = input.point_step;
+      out.row_step = out.point_step * out.width;
+      out.is_dense = input.is_dense;
+      out.data.swap(gpu_removed_raw_);
+      pub_intensity_filtered_out_->publish(out);
+      out.data.swap(gpu_removed_raw_);  // 换回以复用缓冲
+    }
+
+    compact_out.header.stamp = input.header.stamp;
+    compact_out.header.frame_id = frame_id_.empty() ? input.header.frame_id : frame_id_;
+    compact_out.height = 1;
+    compact_out.is_bigendian = false;
+    compact_out.is_dense = true;
+    compact_out.point_step = 4 * static_cast<std::uint32_t>(sizeof(float));
+    compact_out.fields.resize(4);
+    static const char * const names[4] = {"x", "y", "z", "intensity"};
+    for (std::size_t k = 0; k < 4; ++k) {
+      compact_out.fields[k].name = names[k];
+      compact_out.fields[k].offset = static_cast<std::uint32_t>(k * sizeof(float));
+      compact_out.fields[k].datatype = sensor_msgs::msg::PointField::FLOAT32;
+      compact_out.fields[k].count = 1;
+    }
+    compact_out.width = static_cast<std::uint32_t>(gpu_voxels_.size());
+    compact_out.row_step = compact_out.point_step * compact_out.width;
+    compact_out.data.resize(compact_out.row_step);
+    if (!gpu_voxels_.empty()) {
+      std::memcpy(
+        compact_out.data.data(), gpu_voxels_.data(),
+        gpu_voxels_.size() * sizeof(pcp_gpu::VoxelPoint));
+    }
+    return true;
+#else
+    (void)input;
+    (void)compact_out;
+    return false;
+#endif
+  }
+
   void smoothHeightCloud(
     const pcl::PointCloud<pcl::PointXYZI>::Ptr & input,
     pcl::PointCloud<pcl::PointXYZI>::Ptr & output)
@@ -1294,35 +1608,42 @@ private:
         ? -0.5 / (smooth_height_sigma_ * smooth_height_sigma_)
         : 0.0;
 
-    output->resize(input->size());
-    smooth_neighbors_.assign(k, -1);
-    smooth_dists_.assign(k, 0.0f);
+    const std::size_t n = input->size();
+    output->resize(n);
 
-    for (std::size_t i = 0; i < input->size(); ++i) {
-      const auto & p = (*input)[i];
-      double z_num = static_cast<double>(p.z);  // 自身权重 1
-      double w_sum = 1.0;
-      const int found = smooth_kdtree_.nearestKSearch(
-        (*smooth_xy_)[i], k, smooth_neighbors_, smooth_dists_);
-      for (int j = 0; j < found; ++j) {
-        const int ni = smooth_neighbors_[j];
-        if (ni == static_cast<int>(i)) continue;
-        const double dz =
-          static_cast<double>((*input)[ni].z) - static_cast<double>(p.z);
-        double w = 1.0;
-        if (inv2_sigma_z2 != 0.0) {
-          w *= std::exp(inv2_sigma_z2 * dz * dz);
+    // 逐点 kNN 查询与加权完全独立：OpenMP 并行（查询线程安全，各用私有缓冲）
+    #pragma omp parallel
+    {
+      std::vector<int> neighbors(static_cast<std::size_t>(k), -1);
+      std::vector<float> dists(static_cast<std::size_t>(k), 0.0f);
+      #pragma omp for schedule(static)
+      for (std::size_t i = 0; i < n; ++i) {
+        const auto & p = (*input)[i];
+        double z_num = static_cast<double>(p.z);  // 自身权重 1
+        double w_sum = 1.0;
+        const int found = smooth_kdtree_.nearestKSearch(
+          (*smooth_xy_)[i], k, neighbors, dists);
+        for (int j = 0; j < found; ++j) {
+          const int ni = neighbors[static_cast<std::size_t>(j)];
+          if (ni == static_cast<int>(i)) continue;
+          const double dz =
+            static_cast<double>((*input)[static_cast<std::size_t>(ni)].z) -
+            static_cast<double>(p.z);
+          double w = 1.0;
+          if (inv2_sigma_z2 != 0.0) {
+            w *= std::exp(inv2_sigma_z2 * dz * dz);
+          }
+          if (inv2_sigma_s2 != 0.0) {
+            // nearestKSearch 返回平方距离（水平方向，因输入 z 已置 0）
+            const double d2 = static_cast<double>(dists[static_cast<std::size_t>(j)]);
+            w *= std::exp(inv2_sigma_s2 * d2);
+          }
+          z_num += w * static_cast<double>((*input)[static_cast<std::size_t>(ni)].z);
+          w_sum += w;
         }
-        if (inv2_sigma_s2 != 0.0) {
-          // nearestKSearch 返回平方距离（水平方向，因输入 z 已置 0）
-          const double d2 = static_cast<double>(smooth_dists_[j]);
-          w *= std::exp(inv2_sigma_s2 * d2);
-        }
-        z_num += w * static_cast<double>((*input)[ni].z);
-        w_sum += w;
+        (*output)[i] = p;  // 保留 intensity 等字段
+        (*output)[i].z = static_cast<float>(z_num / w_sum);
       }
-      (*output)[i] = p;  // 保留 intensity 等字段
-      (*output)[i].z = static_cast<float>(z_num / w_sum);
     }
     output->width = output->size();
     output->height = 1;
@@ -1383,6 +1704,28 @@ private:
   int smooth_k_neighbors_;
   double smooth_spatial_sigma_;
   double smooth_height_sigma_;
+
+  // ---- 并行/GPU 加速 ----
+  bool use_gpu_{true};
+  int omp_threads_{0};
+  bool gpu_ready_{false};
+#ifdef PCP_HAVE_CUDA
+  std::unique_ptr<pcp_gpu::GpuPreprocess> gpu_;
+  std::vector<pcp_gpu::VoxelPoint> gpu_voxels_;
+  std::vector<pcp_gpu::VoxelPoint> gpu_final_;
+  std::vector<std::uint8_t> gpu_removed_raw_;
+  std::uint32_t gpu_removed_count_{0};
+#endif
+  pcl::PointCloud<pcl::PointXYZI>::Ptr cloud_gpu_result_{
+    new pcl::PointCloud<pcl::PointXYZI>};
+  pcl::KdTreeFLANN<pcl::PointXYZI> sor_kdtree_;
+  std::vector<float> sor_distances_;
+
+  // ---- 可选阶段计时 ----
+  bool profile_timing_{false};
+  int profile_log_every_{50};
+  int profile_frames_{0};
+  std::array<double, 5> prof_ms_{0.0, 0.0, 0.0, 0.0, 0.0};
 
   // ---- 跨帧复用的工作缓冲（避免每帧数 MB 分配 -> 缺页/清零的系统态开销）----
   // 注意：本工程 PCL 的 PointCloud::Ptr = boost::shared_ptr，不能用 std::make_shared

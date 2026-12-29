@@ -23,6 +23,13 @@
 #include <memory>
 
 namespace lslidar_driver {
+    namespace {
+        // 128 条扫描线在 ±12.5°（共 25°）垂直视场内均分
+        constexpr double kLsVerticalMinDeg = -12.5;
+        constexpr double kLsVerticalSpanDeg = 25.0;
+        constexpr int kLsNumLines = 128;
+    }
+
     LslidarLsDriver::LslidarLsDriver(rclcpp::Node::SharedPtr node) : LslidarDriver(node),
                                                                      packet_end_time(0.0),
                                                                      current_packet_time(0.0),
@@ -73,6 +80,7 @@ namespace lslidar_driver {
         node_->declare_parameter<std::string>("lidar_model", "LSS3");
         bool is_add_frame_tmp = false;
         node_->declare_parameter<bool>("is_add_frame", false);
+        node_->declare_parameter<bool>("downsample_to_65_lines", false);
 
         node_->declare_parameter<bool>("is_MatrixTransformation", false);
         node_->declare_parameter<std::vector<double>>("transform_main", std::vector<double>());
@@ -99,12 +107,17 @@ namespace lslidar_driver {
         node_->get_parameter("roll", roll);
         node_->get_parameter("pitch", pitch);
         node_->get_parameter("yaw", yaw);
+        // 配置文件中的 roll/pitch/yaw 单位为角度(deg)，这里统一换算为弧度供旋转矩阵使用
+        roll = roll * M_PI / 180.0;
+        pitch = pitch * M_PI / 180.0;
+        yaw = yaw * M_PI / 180.0;
 
         node_->get_parameter("scan_start_angle", scan_start_angle);
         node_->get_parameter("scan_end_angle", scan_end_angle);
         node_->get_parameter("packet_loss", packet_loss);
         node_->get_parameter("lidar_model", lidar_model);
         node_->get_parameter("is_add_frame", is_add_frame_tmp);
+        node_->get_parameter("downsample_to_65_lines", downsample_to_65_lines);
 
         is_add_frame_.store(is_add_frame_tmp); 
 
@@ -172,14 +185,16 @@ namespace lslidar_driver {
         LS_PARAM << "scan end angle: " << scan_end_angle << LS_END;
         LS_PARAM << "packet loss check: " << std::boolalpha << packet_loss << LS_END;
         LS_PARAM << "is add frame: " << std::boolalpha << is_add_frame_ << LS_END;
+        LS_PARAM << "downsample to 65 lines: " << std::boolalpha << downsample_to_65_lines << LS_END;
 
         if (is_pretreatment) {
             LS_MSG << "x offset: " << x_offset << LS_END;
             LS_MSG << "y offset: " << y_offset << LS_END;
             LS_MSG << "z offset: " << z_offset << LS_END;
-            LS_MSG << "roll: " << roll << LS_END;
-            LS_MSG << "pitch: " << pitch << LS_END;
-            LS_MSG << "yaw: " << yaw << LS_END;
+            // 配置单位为角度(deg)，日志同样按角度打印便于核对（内部变量为弧度）
+            LS_MSG << "roll(deg): " << roll * 180.0 / M_PI << LS_END;
+            LS_MSG << "pitch(deg): " << pitch * 180.0 / M_PI << LS_END;
+            LS_MSG << "yaw(deg): " << yaw * 180.0 / M_PI << LS_END;
         }
 
         LS_SOCKET << "Only accepting packets from IP address: " << lidar_ip_string.c_str() << LS_END;
@@ -288,6 +303,12 @@ namespace lslidar_driver {
             double angle = static_cast<double>(j) * 0.01 * 0.017453293;
             sin_table[j] = sin(angle);
             cos_table[j] = cos(angle);
+        }
+
+        // 预计算 128 线分箱边界仰角的正弦(升序)，逐点二分查线号，无需逐点算 atan2/asin
+        for (int i = 0; i < kLsNumLines - 1; ++i) {
+            const double boundary_deg = kLsVerticalMinDeg + (i + 0.5) * (kLsVerticalSpanDeg / kLsNumLines);
+            line_sin_boundary_[i] = std::sin(boundary_deg * M_PI / 180.0);
         }
 
         double mirror_angle_s3[4] = {1.5, -0.5, 0.5, -1.5};   //摆镜角度   //根据通道不同偏移角度不同
@@ -463,6 +484,13 @@ namespace lslidar_driver {
         time_pub_->publish(std::move(time_msg));
     }
 
+    // 由 sin(仰角) 二分查 128 线分箱，得线号 0~127（边界表已在 initialize 按仰角升序预计算）
+    int LslidarLsDriver::lineIndexFromSinElevation(double sin_elev) const {
+        return static_cast<int>(
+            std::upper_bound(line_sin_boundary_, line_sin_boundary_ + (kLsNumLines - 1), sin_elev) -
+            line_sin_boundary_);
+    }
+
     int LslidarLsDriver::convertCoordinate(const struct FiringLS &lidardata) {    
         double Angle_H = lidardata.azimuth;        
         double Angle_V = lidardata.vertical_angle; 
@@ -477,12 +505,22 @@ namespace lslidar_driver {
         const float y_coord = lidardata.distance * cos_table[table_index_V] * cos_table[table_index_H];
         const float z_coord = lidardata.distance * sin_table[table_index_V];
 
+        // 降线开关：关闭时不计算线号（与原驱动一致、零额外开销）；
+        // 开启时复用上面已查表的 sin(垂直角) 二分查 0~127，只保留偶数线号 + 最后一根线(127)
+        int ring = lidardata.channel_number;  // 未开启降线时 ring 保持原语义：摆镜通道号
+        if (downsample_to_65_lines) {
+            ring = lineIndexFromSinElevation(sin_table[table_index_V]);
+            if ((ring & 1) != 0 && ring != kLsNumLines - 1) {
+                return 0;  // 丢弃奇数线，只发布 0,2,...,126,127
+            }
+        }
+
         VPoint point;
         point.x = x_coord;
         point.y = y_coord;
         point.z = z_coord;
         point.intensity = lidardata.intensity;
-        point.ring = lidardata.channel_number;
+        point.ring = ring;
         point.time = lidardata.time;
         setPointRGB(&point);
 
@@ -530,12 +568,22 @@ namespace lslidar_driver {
         const float y_coord = lidardata.distance * fCosV_angle * fCosCite_H;
         const float z_coord = lidardata.distance * fSinV_angle;
 
+        // 降线开关：关闭时不计算线号（与原驱动一致、零额外开销）；
+        // 开启时直接用上面已算好的 fSinV_angle(=sin 仰角) 二分查 0~127
+        int ring = lidardata.channel_number;  // 未开启降线时 ring 保持原语义：摆镜通道号
+        if (downsample_to_65_lines) {
+            ring = lineIndexFromSinElevation(fSinV_angle);
+            if ((ring & 1) != 0 && ring != kLsNumLines - 1) {
+                return 0;  // 丢弃奇数线，只发布 0,2,...,126,127
+            }
+        }
+
         VPoint point;
         point.x = x_coord;
         point.y = y_coord;
         point.z = z_coord;
         point.intensity = lidardata.intensity;
-        point.ring = lidardata.channel_number;
+        point.ring = ring;
         point.time = lidardata.time;
         setPointRGB(&point);
 

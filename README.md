@@ -40,6 +40,11 @@ ros2 launch pointcloud_preprocess pointcloud_preprocess.launch.py
 
 - 输入：`/front|rear/rslidar_points_leveled`
 - 输出：`/front|rear/leveled_filtered_smoothed`（全量扬尘过滤 + 降采样 + 高度平滑）
+- **GPU 加速（CUDA，默认开启）**：`pointcloud_preprocess` 的「强度连通过滤 + 扬尘网格密度过滤 + 体素降采样 + 统计离群点过滤(SOR) + 双边高度平滑」整条链路都在 GPU 上执行（RTX 3060 实测 4~9 ms/帧，原纯 CPU 约 55~115 ms/帧）。
+  - `use_gpu:=false` 可切回 CPU 路径（该路径的 SOR/平滑用 OpenMP 并行，`omp_threads:=4` 最优；线程开太多会因抢占反而变慢）。
+  - GPU 路径要求：开启降采样与扬尘过滤、`enable_ground_cluster_filter:=false`、`dust_filter_history_frames:=0`；订阅了 `leveled_dust_filtered` 调试话题时会自动回退 CPU，并给出提示。
+  - 构建需要 CUDA Toolkit（`find_package(CUDAToolkit)`，架构默认 `sm_86`，换卡改 `CMakeLists.txt` 里的 `CUDA_ARCHITECTURES`）；无 CUDA 环境会自动编译成纯 CPU 版本。
+  - 调参：`ros2 param get/set` 或直接改 `src/pointcloud_preprocess/config/params.yaml` 的 `use_gpu` / `omp_threads`；调试耗时可临时设 `profile_timing:=true`（每 `profile_log_every` 帧打印一次各阶段均耗时）。
 
 ## 4. 启动边坡检测节点（range_image_segmentation）
 
@@ -71,6 +76,7 @@ ros2 launch perception_common warning_fusion.launch.py
   - `/perception/object_recognition/detection/rear/objects`（`autoware_perception_msgs/DetectedObjects`）
   - `/perception/cliff_edge/front/points`（`autodth_perception_msgs/CliffEdgePoints`）
   - `/perception/cliff_edge/rear/points`（`autodth_perception_msgs/CliffEdgePoints`）
+  - `/perception/stop_command`（`dth_messages/StopCommand`，消抖后的障碍物达到停车阈值时发布）
 
 ## 7. 一键启动以上所有节点
 
@@ -115,6 +121,9 @@ ros2 launch perception_common perception_bringup_v2.launch.py use_bag:=false lid
 # 只跑链路、不启动 rviz
 ros2 launch perception_common perception_bringup_v2.launch.py use_bag:=false start_rviz:=false
 
+# 需要 lidar_leveling 调平节点时（驱动未做安装角补偿）
+ros2 launch perception_common perception_bringup_v2.launch.py use_bag:=false start_leveling:=true
+
 # 换 bag / 不循环
 ros2 launch perception_common perception_bringup_v2.launch.py \
   front_bag:=rosbag2_obstacle_front rear_bag:=rosbag2_obstacle_rear bag_loop:=false
@@ -127,6 +136,7 @@ ros2 launch perception_common perception_bringup_v2.launch.py \
 | `front_bag` / `rear_bag` | `rosbag2_stone_front` / `rosbag2_stone_rear` | 回放的 bag 目录 |
 | `bag_loop` | `true` | bag 是否 `--loop` 循环 |
 | `bag_delay_s` | `3.0` | 延迟多久开始回放（等下游节点就位） |
+| `start_leveling` | `false` | 是否启动 `lidar_leveling` 调平节点（`/<side>/rslidar_points` → `/<side>/rslidar_points_leveled`）；`false` 时依赖雷达驱动内置旋转补偿，预处理直接取 `/<side>/rslidar_points` |
 | `workspace_dir` | 空（=当前目录） | bag 与 `.rviz` 的相对路径基准 |
 | `start_rviz` | `true` | 是否启动 `front.rviz` / `rear.rviz` |
 | `front_rviz_config` / `rear_rviz_config` | `front.rviz` / `rear.rviz` | rviz 配置文件名 |
@@ -148,3 +158,9 @@ rviz2 -d perception_viz_front.rviz
 
 # 终端 3：后雷达 rviz
 rviz2 -d perception_viz_rear.rviz
+
+
+
+
+
+

@@ -35,33 +35,69 @@ range_image_segmentation_front:
     motion_w_thresh: 0.05
     motion_timeout_s: 0.5
 
-    max_range: 12.0        # 只取 12m 内的点
+    max_range: 12.0        # 只取 10m 内的点
     min_range: 0.2         # 最小距离(m)，小于该值的点丢弃
     gap_thresh: 1.5        # 相邻点距离差大于该值视为断点(m)，近处基准阈值
-    gap_slope: 0.15        # 断点阈值随距离线性放大系数(1/m)：有效阈值 = gap_thresh + gap_slope*range
+    gap_slope: 0.3        # 断点阈值随距离线性放大系数(1/m)：有效阈值 = gap_thresh + gap_slope*range
     edge_max_range: 12.0   # 边缘点输出距离上限(m)，大于该值的边缘点丢弃
     cliff_min_elev: -8.0  # 悬崖点最小垂直角(度)，垂直角大于该值的悬崖点视为远处误判过滤
-    outlier_mean_k: 6      # 离群点判断的近邻数
-    outlier_std_mul: 0.5   # 离群点剔除的 std 倍数
+    # 边坡点落在坡下（坡下点判据判为坡下的点）时：沿同一方位列由远及近找第一个坡上点；
+    # ①某一列整列都是坡下点（找不到坡上点）→ 该列边坡点固定为「落在虚拟地面上、相对雷达正下方水平距离该值的点」；
+    # ②所有变坡点全落在坡下（该侧无坡上边坡点）→ 输出一整圈（全部方位列）虚拟地面上、水平距离该值的边坡点。
+    # 默认 2.5m < 停车阈值 2.8m → DANGER/停车；<=0 关闭（保留原坡下点）。
+    edge_below_ring_radius: 2.0
+    # 坡下边缘点后处理总开关：true=启用（坡下边坡点改取坡上点 / 整列坡下→合成该半径的虚拟地面点 / 全坡下→补一圈）；
+    # false=禁用（保留原始边坡点，注意还需 below_points_enable=true 才会生效）
+    edge_below_handling_enable: false
 
-    # ---- 方位角聚类（线段可视化）：边缘点按方位角排序后聚类，每簇一条线、不同颜色 ----
-    cluster_gap_range: 1.0   # 相邻两点 range 差大于该值视为不同簇(m)
-    cluster_gap_dist: 1.0    # 相邻两点欧氏距离大于该值视为不同簇(m)
-    cluster_min_points: 5   # 每簇最少点数，少于该值的簇过滤
-    edge_smooth_enable: true   # 是否对每簇折线做平滑
+    # ---- 边缘折线平滑（滑动平均）----
+    edge_smooth_enable: true   # 是否对边缘折线做滑动平均
     smooth_window: 3           # 居中滑动平均窗口点数（自动取奇数，两侧对称；<=1 或平滑关闭时不生效）
+    # ---- 原始边界调试输出：Rule1(沟壑)+Rule4(边坡) 算完直接发（不后处理/不裁剪/不平滑）+ 每帧打印点数 ----
+    raw_edge_enable: true
+    raw_edge_topic: "/front/ditch_raw"
+    # ---- 虚拟平地（纯 rviz 辅助显示，不参与检测）----
+    # 按雷达安装高度 + 安装角度在「雷达坐标系」里画一张想象中的平地（半透明 MarkerArray），
+    # 叠在点云上看地面点是否贴合。参数可在运行时用 ros2 param set 微调（1s 内生效）。
+    #   virtual_plane_height    雷达原点到地面的垂距(m)
+    #   virtual_plane_pitch/roll 地面在雷达坐标系中的残余倾角(度)，与 lidar_leveling 同约定
+    #                           （R = Ry(pitch)*Rx(roll) 可把地面调平）
+    virtual_plane_enable: true
+    virtual_plane_topic: "/front/virtual_ground"
+    virtual_plane_height: 0.92      # 实测（current 前雷达点云 RANSAC 拟合）0.92 m
+    virtual_plane_pitch_deg: -5.8   # 实测 -5.80°
+    virtual_plane_roll_deg: -0.3    # 实测 -0.32°
+    virtual_plane_half_x: 15.0      # 平面沿调平后 x 向半长(m)
+    virtual_plane_half_y: 15.0      # 平面沿调平后 y 向半宽(m)
+    virtual_plane_alpha: 0.05       # 不透明度（尽可能透；与柱面抛物面共用）
+    virtual_plane_color_r: 0.20     # 绿色
+    virtual_plane_color_g: 1.00
+    virtual_plane_color_b: 0.20
 
-    # ---- 障碍物框过滤：订阅 cluster 的全量框，剔除框内由地面障碍物/推进梁形成的假边缘 ----
-    box_topic: "/front/box/cluster/euclidean_all"   # 全量框话题（cluster 发布，不过滤）
-    box_filter_enable: true     # 是否启用框内边缘点过滤
-    box_filter_margin: 0.0      # 包围盒外扩边距(m)，0 表示不扩展
+    # ---- 坡下点判定：柱面抛物面以下 → 坡下点（只分地面点 / 坡下点两类；rviz 画在 ns=virtual_quadric）----
+    # 局部系：u = 沿平面内 x 距雷达垂足、w = 高于虚拟平面的高度；沿横向 v 拉伸（剖面是抛物线）
+    #   u - quadric_vertex_u = quadric_k * (w - quadric_vertex_w)^2     （k>0 → 开口朝 +x）
+    # 下半部：w_lo(u) = wv - sqrt((u - uv)/k)；点 w < w_lo(u) - quadric_tolerance → 坡下点，否则地面点
+    # 顶点默认 (0,0) = 虚拟平面上雷达正下方的地面点；u <= uv（顶点后方，120° 视场内不会出现）按地面点
+    below_points_enable: true
+    quadric_k: 10.0          # 开口系数 u=k*w^2（越小开口越大、允许深度越深）：允许深度 = sqrt(u/k)；k=10 → 1m:0.32 / 5m:0.71 / 10m:1.00 / 20m:1.41 m
+    quadric_vertex_w: 0.0    # m：顶点高度（相对虚拟平面；0=雷达正下方地面点，负值往下移可放宽容忍）
+    quadric_vertex_u: 0.0    # m：顶点沿 u 偏移（距雷达垂足）
+    quadric_tolerance: 0.0   # m：额外容差（低于下半部曲面超过该值才判坡下）
+    quadric_alpha: 0.25      # rviz 网格透明度
+    below_points_topic: "/front/ground_wedge_outside"   # 坡下点云话题（话题名沿用旧名，避免改 rviz）
 
     horizontal_angle_min: -60.0   # 水平角下限(度)
     horizontal_angle_max: 60.0    # 水平角上限(度)
-    horizontal_res: 5.0          # 水平分辨率(度/格)
+    horizontal_res: 4.0          # 水平分辨率(度/格)
     vertical_angle_min: -60.0     # 俯仰角下限(度，最下方)
     vertical_angle_max: 60.0       # 俯仰角上限(度，最上方/水平)
     vertical_res:  0.5          # 垂直分辨率(度/格)
+
+    # ---- 距离图像（灰度=距离）：点云按(方位角,俯仰角)投影成 cols×rows 的 mono8 图像 ----
+    # 每格取最近点距离：近=亮(255)、远=暗(1)、无点=0；行0=最上方(vert_max)、列0=horiz_min
+    range_image_enable: false
+    range_image_topic: "/front/range_image"
 
 # ============ 后雷达 (rear) ============
 range_image_segmentation_rear:
@@ -89,28 +125,62 @@ range_image_segmentation_rear:
 
     max_range: 12.0
     min_range: 0.2
-    gap_thresh: 1.5
+    gap_thresh: 1.0
     gap_slope: 0.15
     edge_max_range: 12.0
     cliff_min_elev: -8.0
-    outlier_mean_k: 6
-    outlier_std_mul: 0.5
+    # 边坡点落在坡下时：沿同一方位列由远及近找第一个坡上点；
+    # ①某一列整列坡下（找不到坡上点）→ 该列边坡点固定为「落在虚拟地面上、相对雷达正下方水平距离该值的点」；
+    # ②所有变坡点全落在坡下 → 输出一整圈（全部方位列）虚拟地面上、水平距离该值的边坡点。
+    # 默认 2.5m < 停车阈值 2.8m → 停车；<=0 关闭。
+    edge_below_ring_radius: 2.0
+    edge_below_handling_enable: false
 
-    # ---- 方位角聚类（线段可视化）：边缘点按方位角排序后聚类，每簇一条线、不同颜色 ----
-    cluster_gap_range: 1.0   # 相邻两点 range 差大于该值视为不同簇(m)
-    cluster_gap_dist: 1.0    # 相邻两点欧氏距离大于该值视为不同簇(m)
-    cluster_min_points: 5   # 每簇最少点数，少于该值的簇过滤
-    edge_smooth_enable: true   # 是否对每簇折线做平滑
+    # ---- 边缘折线平滑（滑动平均）----
+    edge_smooth_enable: true   # 是否对边缘折线做滑动平均
     smooth_window: 3           # 居中滑动平均窗口点数（自动取奇数，两侧对称；<=1 或平滑关闭时不生效）
+    # ---- 原始边界调试输出：Rule1(沟壑)+Rule4(边坡) 算完直接发（不后处理/不裁剪/不平滑）+ 每帧打印点数 ----
+    raw_edge_enable: true
+    raw_edge_topic: "/rear/ditch_raw"
+    # ---- 虚拟平地（纯 rviz 辅助显示，不参与检测）----
+    # 按雷达安装高度 + 安装角度在「雷达坐标系」里画一张想象中的平地（半透明 MarkerArray），
+    # 叠在点云上看地面点是否贴合。参数可在运行时用 ros2 param set 微调（1s 内生效）。
+    #   virtual_plane_height    雷达原点到地面的垂距(m)
+    #   virtual_plane_pitch/roll 地面在雷达坐标系中的残余倾角(度)，与 lidar_leveling 同约定
+    #                           （R = Ry(pitch)*Rx(roll) 可把地面调平）
+    virtual_plane_enable: true
+    virtual_plane_topic: "/rear/virtual_ground"
+    virtual_plane_height: 2.80      # 实测（当前后雷达点云 RANSAC 拟合 5 帧均值）2.56 m
+    virtual_plane_height: 3.0      # 实测（当前后雷达点云 RANSAC 拟合 5 帧均值）2.56 m
+    virtual_plane_pitch_deg: -1.5   # 实测 -1.53° ± 0.11°
+    virtual_plane_roll_deg: -1.5    # 实测 -1.50° ± 0.10°
+    virtual_plane_half_x: 15.0      # 平面沿调平后 x 向半长(m)
+    virtual_plane_half_y: 15.0      # 平面沿调平后 y 向半宽(m)
+    virtual_plane_alpha: 0.05       # 不透明度（尽可能透；与柱面抛物面共用）
+    virtual_plane_color_r: 0.20     # 绿色
+    virtual_plane_color_g: 1.00
+    virtual_plane_color_b: 0.20
 
-    # ---- 障碍物框过滤：订阅 cluster 的全量框，剔除框内由地面障碍物/推进梁形成的假边缘 ----
-    box_topic: "/rear/box/cluster/euclidean_all"   # 全量框话题（cluster 发布，不过滤）
-    box_filter_enable: true     # 是否启用框内边缘点过滤
-    box_filter_margin: 0.0      # 包围盒外扩边距(m)，0 表示不扩展
+    # ---- 坡下点判定：柱面抛物面以下 → 坡下点（只分地面点 / 坡下点两类；rviz 画在 ns=virtual_quadric）----
+    # 局部系：u = 沿平面内 x 距雷达垂足、w = 高于虚拟平面的高度；沿横向 v 拉伸（剖面是抛物线）
+    #   u - quadric_vertex_u = quadric_k * (w - quadric_vertex_w)^2     （k>0 → 开口朝 +x）
+    # 下半部：w_lo(u) = wv - sqrt((u - uv)/k)；点 w < w_lo(u) - quadric_tolerance → 坡下点，否则地面点
+    # 顶点默认 (0,0) = 虚拟平面上雷达正下方的地面点；u <= uv（顶点后方，120° 视场内不会出现）按地面点
+    below_points_enable: true
+    quadric_k: 10.0          # 开口系数 u=k*w^2（越小开口越大、允许深度越深）：允许深度 = sqrt(u/k)；k=10 → 1m:0.32 / 5m:0.71 / 10m:1.00 / 20m:1.41 m
+    quadric_vertex_w: 0.0    # m：顶点高度（相对虚拟平面；0=雷达正下方地面点，负值往下移可放宽容忍）
+    quadric_vertex_u: 0.0    # m：顶点沿 u 偏移（距雷达垂足）
+    quadric_tolerance: 0.0   # m：额外容差（低于下半部曲面超过该值才判坡下）
+    quadric_alpha: 0.25      # rviz 网格透明度
+    below_points_topic: "/rear/ground_wedge_outside"   # 坡下点云话题（话题名沿用旧名，避免改 rviz）
 
     horizontal_angle_min: -60.0
     horizontal_angle_max: 60.0
-    horizontal_res: 6.0
+    horizontal_res: 4.0
     vertical_angle_min: -60.0
     vertical_angle_max: 60.0
     vertical_res: 0.5
+
+    # ---- 距离图像（灰度=距离，mono8，cols×rows）：近亮远暗，无点=0 ----
+    range_image_enable: true
+    range_image_topic: "/rear/range_image"

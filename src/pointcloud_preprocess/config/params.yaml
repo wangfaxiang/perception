@@ -22,6 +22,12 @@ pointcloud_preprocess_front:
     downsampled_topic: "/front/leveled_downsampled"         # 发布：降采样后点云
     frame_id: ""                                            # 输出 frame_id，为空则沿用输入
 
+    # ---- GPU / 并行加速 ----
+    use_gpu: true                 # true: CUDA 加速（强度过滤+扬尘+体素降采样+SOR+平滑）；false: CPU 路径
+    omp_threads: 4                # CPU 路径 OpenMP 线程数（实测 4 最优；16 线程会因抢占反而变慢；0=OpenMP 默认）
+    # profile_timing: false       # 调试：打印各阶段平均耗时
+    # profile_log_every: 50       # 调试：每 N 帧打印一次
+
     # ---- 扬尘过滤（单帧球坐标网格密度法，全量）----
     enable_dust_filter: true
     dust_filter_horiz_angle_resolution: 0.5
@@ -89,6 +95,10 @@ pointcloud_preprocess_rear:
     dust_filtered_topic: "/rear/leveled_dust_filtered"
     downsampled_topic: "/rear/leveled_downsampled"
     frame_id: ""
+
+    # ---- GPU / 并行加速 ----
+    use_gpu: true
+    omp_threads: 4
 
     # ---- 扬尘过滤（单帧球坐标网格密度法，全量）----
     enable_dust_filter: true

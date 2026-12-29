@@ -145,9 +145,9 @@ cx:  							  # 确保与对应launch文件中命名空间一致
       x_offset: 0.0               # X轴平移(m) 
       y_offset: 0.0               # Y轴平移(m)
       z_offset: 0.0               # Z轴平移(m)
-      roll: 0.0                   # X轴旋转(rad)
-      pitch: 0.0                  # Y轴旋转(rad)
-      yaw: 0.0                    # Z轴旋转(rad)
+      roll: 0.0                   # X轴旋转(deg)
+      pitch: 0.0                  # Y轴旋转(deg)
+      yaw: 0.0                    # Z轴旋转(deg)
       
       is_MatrixTransformation: false  # 预处理开关 true 使用以下两个(4*4)矩阵进行转换(若只转换一次，可将其中一个删除)，false不使用
       transform_main:
@@ -271,9 +271,9 @@ cx:  							  # 确保与对应launch文件中命名空间一致
   - **`x_offset`**: rviz2 中表现为围绕红色的 x 轴偏移量 单位: m 
   - **`y_offset`**: rviz2 中表现为围绕绿色的 y 轴偏移量 单位: m
   - **`z_offset`**: rviz2 中表现为围绕蓝色的 z 轴偏移量 单位: m
-  - **`roll`**:    rviz2 中表现为围绕红色的 x 轴旋转   单位: rad
-  - **`pitch`**:  rviz2 中表现为围绕绿色的 y 轴旋转   单位: rad
-  - **`yaw`**:      rviz 中表现为围绕蓝色的 z 轴旋转   单位: rad
+  - **`roll`**:    rviz2 中表现为围绕红色的 x 轴旋转   单位: deg（内部换算为弧度）
+  - **`pitch`**:  rviz2 中表现为围绕绿色的 y 轴旋转   单位: deg（内部换算为弧度）
+  - **`yaw`**:      rviz 中表现为围绕蓝色的 z 轴旋转   单位: deg（内部换算为弧度）
   
 - is_MatrixTransformation
 

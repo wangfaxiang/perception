@@ -22,8 +22,11 @@
 - 旧的 `/perception/edge_warning`、`/perception/obstacle_warning` 由标准检测消息替代。
 - 每路按 `heartbeat_hz`（默认 10Hz）周期发布，无目标时发布空消息心跳
   （`objects` / `points` 为空数组）。
-- 有检测时 `header.frame_id` 沿用源检测的雷达坐标系（如 `front_rslidar`）；
-  无检测空消息用 `frame_id` 参数（默认 `base_link`）。
+- 前/后分路输出话题的 `header.frame_id` 由 `front_objects_frame_id` /
+  `rear_objects_frame_id` / `front_cliff_frame_id` / `rear_cliff_frame_id`
+  （默认 `front_lidar_link` / `rear_lidar_link`）统一覆盖（源检测的 `front_rslidar` /
+  `rear_rslidar` 与它们是同一物理坐标系，仅名称不同），空心跳消息也用同一帧。
+- `/perception/stop_command` 的 `header.frame_id` 用 `frame_id` 参数（默认 `base_link`）。
 
 ## 输入
 
@@ -68,6 +71,8 @@
 ## 参数
 
 见 `config/params.yaml`：`warning_fusion` 段配置输出/输入话题、`frame_id`、
+`front_objects_frame_id`、`rear_objects_frame_id`、
+`front_cliff_frame_id`、`rear_cliff_frame_id`、
 `heartbeat_hz`、`source_timeout_s`、`iou_match_threshold`、`center_match_max_dist`、
 `debounce_frames`、`release_debounce_frames`。
 

@@ -12,8 +12,13 @@ warning_fusion 的障碍物来源已切到 elevation_obstacle_detection。
        （两个 bag 里的话题名已是 /front/rslidar_points、/rear/rslidar_points，无需 remap）
   0.5) 雷达数据流监测：前后雷达各一个 lidar_status_monitor 节点，
        订阅 /<side>/lidar_heartbeat -> 发布 /sensing/lidar/<side>/stream_alive（std_msgs/Bool）
-  （点云调平已下沉到雷达驱动：lslidar 配置中的 pitch/roll/yaw 预处理，
-    驱动直接发布调平后的 /<side>/rslidar_points，不再启动 lidar_leveling 节点）
+  0.75) 点云调平（可选，由 start_leveling 控制，默认 false）：
+       - start_leveling:=false（默认）：依赖雷达驱动内置的安装角补偿（lslidar 配置中的
+         is_pretreatment + pitch/roll/yaw），驱动直接发布调平后的 /<side>/rslidar_points；
+       - start_leveling:=true：额外启动 lidar_leveling 节点
+         (/<side>/rslidar_points -> /<side>/rslidar_points_leveled)，
+         此时驱动侧不要再做旋转补偿，且 pointcloud_preprocess 的 input_topic 需为
+         /<side>/rslidar_points_leveled。
   1) pointcloud_preprocess 点云预处理(扬尘过滤+降采样+高度平滑) -> /<side>/leveled_filtered_smoothed
   2) range_image_segmentation 边坡/沟壑检测 -> /<side>/ditch_cloud、/<side>/ditch_line
   3) elevation_obstacle_detection 局部高程差障碍物检测 -> /<side>/elevation_obstacle/...（warning_fusion 障碍物来源）
@@ -34,6 +39,9 @@ warning_fusion 的障碍物来源已切到 elevation_obstacle_detection。
 
   # 切速腾 rslidar_sdk
   ros2 launch perception_common perception_bringup_v2.launch.py use_bag:=false lidar_driver:=rslidar
+
+  # 额外启动 lidar_leveling 调平节点（驱动未做安装角补偿时用）
+  ros2 launch perception_common perception_bringup_v2.launch.py use_bag:=false start_leveling:=true
 
   # 换 bag / 不循环 / 调延迟
   ros2 launch perception_common perception_bringup_v2.launch.py \\
@@ -155,7 +163,22 @@ def _launch_setup(context):
             )
         )
 
-    # ---------- 1~4) 感知链路（调平已在驱动内完成，输入 /<side>/rslidar_points） ----------
+    # ---------- 0.75) 点云调平（可选，start_leveling 控制） ----------
+    # 默认 false：调平已在驱动内完成（lslidar is_pretreatment + pitch/roll/yaw），
+    # 驱动直接发布 /<side>/rslidar_points。
+    # true：启动 lidar_leveling，/<side>/rslidar_points -> /<side>/rslidar_points_leveled，
+    # 此时预处理节点的 input_topic 需指向 _leveled 话题，且驱动侧不要再做旋转补偿。
+    if is_true('start_leveling'):
+        actions.append(LogInfo(
+            msg='[bringup] 0.75 点云调平: lidar_leveling front + rear '
+                '(/<side>/rslidar_points -> /<side>/rslidar_points_leveled)'))
+        actions.append(_include('lidar_leveling', 'lidar_leveling.launch.py'))
+    else:
+        actions.append(LogInfo(
+            msg='[bringup] 0.75 点云调平: 已关闭 (start_leveling:=false)，'
+                '点云取雷达驱动输出 /<side>/rslidar_points'))
+
+    # ---------- 1~4) 感知链路 ----------
 
     # 点云预处理（扬尘过滤+降采样+高度平滑）→ /<side>/leveled_filtered_smoothed，
     # 是 elevation_obstacle_detection 与 range_image_segmentation 的输入。
@@ -236,6 +259,11 @@ def generate_launch_description():
             description='工作区根目录（bag 与 .rviz 的相对路径基准）；留空 = 当前目录',
         ),
         # ---- 可视化 ----
+        DeclareLaunchArgument(
+            'start_leveling', default_value='false',
+            description='是否启动 lidar_leveling 点云调平节点（/<side>/rslidar_points -> '
+                        '/<side>/rslidar_points_leveled）；false = 依赖雷达驱动内置旋转补偿',
+        ),
         DeclareLaunchArgument(
             'start_rviz', default_value='true', description='是否启动 front/rear 两个 rviz2',
         ),

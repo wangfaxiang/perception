@@ -48,8 +48,14 @@ warning_fusion:
     front_cliff_raw_topic: "/range_image_segmentation_front/cliff_edge_points_raw"
     rear_cliff_raw_topic: "/range_image_segmentation_rear/cliff_edge_points_raw"
 
-    # 无检测（空消息）时的 frame_id；有检测时沿用源检测的 frame_id（雷达坐标系）
+    # /perception/stop_command 的 frame_id（车体系）
     frame_id: "base_link"
+    # 输出话题的 frame_id（契约规定：前/后分路分别为 front_lidar_link / rear_lidar_link）
+    # 源检测 frame_id 为 front_rslidar / rear_rslidar，与前者是同一物理坐标系，仅名称不同
+    front_objects_frame_id: "front_lidar_link"
+    rear_objects_frame_id: "rear_lidar_link"
+    front_cliff_frame_id: "front_lidar_link"
+    rear_cliff_frame_id: "rear_lidar_link"
 
     heartbeat_hz: 10.0         # 发布频率（同时作为无目标心跳）
     source_timeout_s: 0.5      # 单路原始检测断流超时（秒）→ 该路按无检测处理

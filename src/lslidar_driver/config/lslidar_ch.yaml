@@ -35,9 +35,9 @@ ch:
       x_offset: 0.0               # X轴平移(m)
       y_offset: 0.0               # Y轴平移(m)
       z_offset: 0.0               # Z轴平移(m)
-      roll: 0.0                   # X轴旋转(rad)
-      pitch: 0.0                  # Y轴旋转(rad)
-      yaw: 0.0                    # Z轴旋转(rad)
+      roll: 0.0                   # X轴旋转(deg)
+      pitch: 0.0                  # Y轴旋转(deg)
+      yaw: 0.0                    # Z轴旋转(deg)
 
       is_MatrixTransformation: false  # 预处理开关 true 使用以下两个(4*4)矩阵进行转换(若只转换一次，可将其中一个删除)
       transform_main:

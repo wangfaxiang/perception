@@ -95,6 +95,9 @@ namespace lslidar_driver {
 
         void publishPointCloudNew(pcl::PointCloud<PointXYZIRT>::Ptr cloud, double cloud_time);
 
+        // 由 sin(仰角) 查 128 线分箱边界表，得线号 0~127（128 线均分 ±12.5° 垂直视场）
+        int lineIndexFromSinElevation(double sin_elev) const;
+
         std::function<void(const lslidar_msgs::msg::LslidarPacket::UniquePtr&)> lslidarPacketProcess;
 
         void packetProcessSingle(const lslidar_msgs::msg::LslidarPacket::UniquePtr& packet);
@@ -153,6 +156,7 @@ namespace lslidar_driver {
         bool packet_loss;
         bool get_ms06_param;
         std::atomic<bool> is_add_frame_;
+        bool downsample_to_65_lines = false;  // 128 线降 65 线：只发布线号 0,2,...,126,127 的点
 
         int channel_number_shift;  // iChannelNumber 的位移位数（6 或 5）
         int symbol_shift;          // iSymmbol 的位移位数（5 或 4）
@@ -165,6 +169,7 @@ namespace lslidar_driver {
         double sin2{};
         double cos_table[36000]{};
         double sin_table[36000]{};
+        double line_sin_boundary_[127]{};  // 128 线分箱边界仰角的正弦(升序)，逐点二分查线号
         double cos_mirror_angle[8]{};
         double sin_mirror_angle[8]{};
         double g_fAngleAcc_V;

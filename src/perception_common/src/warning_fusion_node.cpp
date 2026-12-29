@@ -99,6 +99,17 @@ public:
       "/range_image_segmentation_rear/cliff_edge_points_raw");
 
     frame_id_ = declare_parameter<std::string>("frame_id", "base_link");
+    // 输出话题的坐标帧：源检测（range_image_segmentation / elevation_obstacle_detection）用
+    // front_rslidar / rear_rslidar，与 front_lidar_link / rear_lidar_link 是同一物理坐标系，
+    // 契约对外统一用后者。
+    front_objects_frame_id_ = declare_parameter<std::string>(
+      "front_objects_frame_id", "front_lidar_link");
+    rear_objects_frame_id_ = declare_parameter<std::string>(
+      "rear_objects_frame_id", "rear_lidar_link");
+    front_cliff_frame_id_ = declare_parameter<std::string>(
+      "front_cliff_frame_id", "front_lidar_link");
+    rear_cliff_frame_id_ = declare_parameter<std::string>(
+      "rear_cliff_frame_id", "rear_lidar_link");
     heartbeat_hz_ = declare_parameter<double>("heartbeat_hz", 10.0);
     source_timeout_s_ = declare_parameter<double>("source_timeout_s", 0.5);
     debounce_frames_ = declare_parameter<int>("debounce_frames", 2);
@@ -604,7 +615,8 @@ private:
 
   void publishObstacle(ObstacleChannel &ch, const Source<ObstacleWarning> &warn_src,
                        const rclcpp::Publisher<DetectedObjects>::SharedPtr &pub,
-                       const char *name, const rclcpp::Time &now, size_t &count_out)
+                       const char *name, const std::string &objects_frame_id,
+                       const rclcpp::Time &now, size_t &count_out)
   {
     const bool fresh = isFresh(ch.src, name);
     if (fresh)
@@ -638,7 +650,6 @@ private:
       out.header = ch.last_header;
       if (out.header.stamp.sec == 0 && out.header.stamp.nanosec == 0)
         out.header.stamp = now;
-      if (out.header.frame_id.empty()) out.header.frame_id = frame_id_;
       const uint8_t label = currentObstacleLabel(warn_src, now);
       out.objects.reserve(confirmed.size());
       for (const auto *tr : confirmed)
@@ -648,14 +659,16 @@ private:
     else
     {
       out.header.stamp = now;
-      out.header.frame_id = frame_id_;
     }
+    // 契约帧名统一覆盖（front_lidar_link / rear_lidar_link），空心跳消息也用同一帧
+    out.header.frame_id = objects_frame_id.empty() ? frame_id_ : objects_frame_id;
     pub->publish(out);
   }
 
   void publishCliff(Channel<CliffEdgePoints> &ch,
                     const rclcpp::Publisher<CliffEdgePoints>::SharedPtr &pub,
-                    const char *name, const rclcpp::Time &now, size_t &count_out)
+                    const char *name, const std::string &cliff_frame_id,
+                    const rclcpp::Time &now, size_t &count_out)
   {
     const bool fresh = isFresh(ch.src, name);
     const bool present = fresh && !ch.src.msg.points.empty();
@@ -678,15 +691,15 @@ private:
       out.header = ch.last_nonempty.header;
       if (out.header.stamp.sec == 0 && out.header.stamp.nanosec == 0)
         out.header.stamp = now;
-      if (out.header.frame_id.empty()) out.header.frame_id = frame_id_;
       out.points = ch.last_nonempty.points;
       count_out = out.points.size();
     }
     else
     {
       out.header.stamp = now;
-      out.header.frame_id = frame_id_;
     }
+    // 契约帧名统一覆盖（front_lidar_link / rear_lidar_link），空心跳消息也用同一帧
+    out.header.frame_id = cliff_frame_id.empty() ? frame_id_ : cliff_frame_id;
     pub->publish(out);
   }
 
@@ -699,11 +712,13 @@ private:
     size_t front_cliff_pts = 0, rear_cliff_pts = 0;
 
     publishObstacle(front_boxs_, front_obstacle_, pub_front_objects_, "前/障碍",
-                    now, front_obstacles);
+                    front_objects_frame_id_, now, front_obstacles);
     publishObstacle(rear_boxs_, rear_obstacle_, pub_rear_objects_, "后/障碍",
-                    now, rear_obstacles);
-    publishCliff(front_cliff_, pub_front_cliff_, "前/边坡", now, front_cliff_pts);
-    publishCliff(rear_cliff_, pub_rear_cliff_, "后/边坡", now, rear_cliff_pts);
+                    rear_objects_frame_id_, now, rear_obstacles);
+    publishCliff(front_cliff_, pub_front_cliff_, "前/边坡", front_cliff_frame_id_,
+                 now, front_cliff_pts);
+    publishCliff(rear_cliff_, pub_rear_cliff_, "后/边坡", rear_cliff_frame_id_,
+                 now, rear_cliff_pts);
 
     // ---------- 消抖后的障碍物/边坡 → 停车指令 ----------
     const SideDanger front_danger = inspectSideDanger(front_boxs_, front_obstacle_, now);
@@ -791,6 +806,8 @@ private:
   std::string front_obstacle_topic_, rear_obstacle_topic_;
   std::string front_cliff_raw_topic_, rear_cliff_raw_topic_;
   std::string frame_id_;
+  std::string front_objects_frame_id_, rear_objects_frame_id_;
+  std::string front_cliff_frame_id_, rear_cliff_frame_id_;
   double heartbeat_hz_{10.0}, source_timeout_s_{0.5};
   int debounce_frames_{2}, release_debounce_frames_{2};
   double iou_match_threshold_{0.3};
